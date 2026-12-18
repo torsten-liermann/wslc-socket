@@ -681,3 +681,21 @@ func TestFilterArgs(t *testing.T) {
 		}
 	}
 }
+
+func TestContainerRowName(t *testing.T) {
+	cases := []struct {
+		row  map[string]any
+		want string
+	}{
+		{map[string]any{"Names": []any{"/web"}}, "web"},
+		{map[string]any{"Names": []any{}, "Name": "/fallback"}, "fallback"},
+		{map[string]any{"Names": []any{}, "ID": "abc123"}, "abc123"},
+		{map[string]any{"Names": "/single"}, "single"},
+		{map[string]any{}, ""},
+	}
+	for _, tc := range cases {
+		if got := containerRowName(tc.row); got != tc.want {
+			t.Errorf("containerRowName(%v) = %q, want %q", tc.row, got, tc.want)
+		}
+	}
+}

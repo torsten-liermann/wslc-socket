@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"slices"
 	"sync"
+	"unicode/utf8"
 
 	"github.com/gin-gonic/gin"
 )
@@ -25,18 +26,17 @@ func (s *Server) distributionInspectByName(c *gin.Context, name string) {
 }
 
 // jsonStreamWriter wraps writes as Docker build JSON stream events in bounded
-// chunks and flushes immediately, avoiding scanner line-length limits.
+// UTF-8-safe chunks and flushes immediately, avoiding scanner line-length limits.
 type jsonStreamWriter struct {
 	mu      sync.Mutex
 	w       io.Writer
 	flusher http.Flusher
+	pending []byte
 }
 
-func (sw *jsonStreamWriter) writeEvent(payload gin.H) error {
+func (sw *jsonStreamWriter) writeEventLocked(payload gin.H) error {
 	b, _ := json.Marshal(payload)
 	b = append(b, '\n')
-	sw.mu.Lock()
-	defer sw.mu.Unlock()
 	if _, err := sw.w.Write(b); err != nil {
 		return err
 	}
@@ -46,16 +46,56 @@ func (sw *jsonStreamWriter) writeEvent(payload gin.H) error {
 	return nil
 }
 
+func (sw *jsonStreamWriter) writeEvent(payload gin.H) error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	return sw.writeEventLocked(payload)
+}
+
+func utf8SafeCut(b []byte) int {
+	for i := len(b) - 1; i >= 0 && i >= len(b)-3; i-- {
+		if utf8.RuneStart(b[i]) {
+			if !utf8.FullRune(b[i:]) {
+				return i
+			}
+			return len(b)
+		}
+	}
+	return len(b)
+}
+
 func (sw *jsonStreamWriter) Write(p []byte) (int, error) {
 	const maxChunk = 32 * 1024
-	for rem := p; len(rem) > 0; {
-		n := min(len(rem), maxChunk)
-		if err := sw.writeEvent(gin.H{"stream": string(rem[:n])}); err != nil {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	buf := p
+	if len(sw.pending) > 0 {
+		buf = append(sw.pending, p...)
+		sw.pending = nil
+	}
+	for len(buf) > 0 {
+		n := utf8SafeCut(buf[:min(len(buf), maxChunk)])
+		if n == 0 {
+			sw.pending = append([]byte(nil), buf...)
+			break
+		}
+		if err := sw.writeEventLocked(gin.H{"stream": string(buf[:n])}); err != nil {
 			return 0, err
 		}
-		rem = rem[n:]
+		buf = buf[n:]
 	}
 	return len(p), nil
+}
+
+func (sw *jsonStreamWriter) Flush() error {
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if len(sw.pending) == 0 {
+		return nil
+	}
+	rem := sw.pending
+	sw.pending = nil
+	return sw.writeEventLocked(gin.H{"stream": string(rem)})
 }
 
 func appendMapQueryFlags(opts []string, raw, flag string) ([]string, error) {
@@ -135,10 +175,12 @@ func (s *Server) build(c *gin.Context) {
 	}
 	sw.mu.Unlock()
 
-	if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
+	waitErr := cmd.Wait()
+	_ = sw.Flush()
+	if waitErr != nil && c.Request.Context().Err() == nil {
 		_ = sw.writeEvent(gin.H{
-			"errorDetail": gin.H{"message": err.Error()},
-			"error":       err.Error(),
+			"errorDetail": gin.H{"message": waitErr.Error()},
+			"error":       waitErr.Error(),
 		})
 	}
 }

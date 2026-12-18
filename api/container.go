@@ -2,6 +2,7 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -543,19 +544,19 @@ func (s *Server) containerUnpause(c *gin.Context) {
 var waitPollInterval = 200 * time.Millisecond
 
 func matchesContainerEvent(actorID, actorName, containerID, containerName string) bool {
-	if containerID != "" && actorID == containerID {
-		return true
+	if containerID != "" {
+		return actorID == containerID
 	}
 	return actorName == containerName || actorID == containerName
 }
 
-func eventSinceUnix(state map[string]any, obj map[string]any) int64 {
+func eventSince(state, obj map[string]any) time.Time {
 	for _, raw := range []string{str(state["StartedAt"]), str(obj["Created"])} {
 		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil && t.Year() > 1 {
-			return t.Unix()
+			return t
 		}
 	}
-	return time.Now().Add(-time.Second).Unix()
+	return time.Now().Add(-time.Second)
 }
 
 func (s *Server) containerWait(c *gin.Context) {
@@ -620,12 +621,19 @@ func (s *Server) containerWait(c *gin.Context) {
 	// Subscribe to native container events before flushing headers so an
 	// auto-removed (--rm) container's die event (carrying exitCode) is never
 	// lost between inspect polls.
+	since := eventSince(state, obj)
+	eventTarget := containerName
+	if containerID != "" {
+		eventTarget = containerID
+	}
 	waitCtx, cancel := context.WithCancel(c.Request.Context())
 	defer cancel()
 	cmd := s.WSL.CommandContext(waitCtx, "events", "--format", "json",
-		"--since", strconv.FormatInt(eventSinceUnix(state, obj), 10),
+		"--since", strconv.FormatInt(since.Unix(), 10),
 		"--filter", "type=container",
-		"--filter", "container="+containerName)
+		"--filter", "container="+eventTarget)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -635,15 +643,24 @@ func (s *Server) containerWait(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer cmd.Wait()
+	waited := false
+	defer func() {
+		cancel()
+		if !waited {
+			_ = cmd.Wait()
+		}
+	}()
 	sendHeaders()
 
+	sinceNano := since.UnixNano()
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
 	for scanner.Scan() {
 		var evt struct {
-			Action string `json:"Action"`
-			Actor  struct {
+			Action   string `json:"Action"`
+			Time     int64  `json:"time"`
+			TimeNano int64  `json:"timeNano"`
+			Actor    struct {
 				ID         string            `json:"ID"`
 				Attributes map[string]string `json:"Attributes"`
 			} `json:"Actor"`
@@ -652,6 +669,9 @@ func (s *Server) containerWait(c *gin.Context) {
 			continue
 		}
 		if !matchesContainerEvent(evt.Actor.ID, evt.Actor.Attributes["name"], containerID, containerName) {
+			continue
+		}
+		if (evt.TimeNano > 0 && evt.TimeNano < sinceNano) || (evt.TimeNano == 0 && evt.Time > 0 && evt.Time < since.Unix()) {
 			continue
 		}
 		switch evt.Action {
@@ -670,9 +690,25 @@ func (s *Server) containerWait(c *gin.Context) {
 			return
 		}
 	}
-	if c.Request.Context().Err() == nil {
-		done(exitCode)
+	scanErr := scanner.Err()
+	if scanErr != nil {
+		cancel()
 	}
+	waitErr := cmd.Wait()
+	waited = true
+	if c.Request.Context().Err() != nil {
+		return
+	}
+	msg := "event stream ended before container exited"
+	if detail := strings.TrimSpace(errBuf.String()); detail != "" {
+		msg = detail
+	} else if scanErr != nil {
+		msg = scanErr.Error()
+	} else if waitErr != nil {
+		msg = waitErr.Error()
+	}
+	_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": 0, "Error": gin.H{"Message": msg}})
+	c.Writer.Flush()
 }
 
 func (s *Server) containerRename(c *gin.Context) {
@@ -942,7 +978,22 @@ func (s *Server) containerAttach(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer conn.Close()
+	var connMu sync.Mutex
+	connClosed := false
+	defer func() {
+		connMu.Lock()
+		connClosed = true
+		_ = conn.Close()
+		connMu.Unlock()
+	}()
+	checkPipe := func() (bool, bool) {
+		connMu.Lock()
+		defer connMu.Unlock()
+		if connClosed {
+			return false, false
+		}
+		return namedPipeState(conn)
+	}
 
 	// Containers are created without a TTY (create never passes --tty), so
 	// the Docker client demultiplexes the stream; raw bytes make it fail with
@@ -990,16 +1041,44 @@ func (s *Server) containerAttach(c *gin.Context) {
 		return
 	}
 	go func() {
+		dst := io.Discard
 		if stdinPipe != nil {
-			_, copyErr := io.Copy(stdinPipe, bufrw)
+			dst = stdinPipe
+		}
+		_, copyErr := io.Copy(dst, bufrw)
+		if stdinPipe != nil {
 			_ = stdinPipe.Close()
-			if copyErr != nil {
+		}
+		if copyErr != nil {
+			cancelAttach()
+			return
+		}
+		isPipe, broken := checkPipe()
+		if !isPipe {
+			if stdinPipe == nil {
 				cancelAttach()
 			}
 			return
 		}
-		_, _ = io.Copy(io.Discard, bufrw)
-		cancelAttach()
+		if broken {
+			cancelAttach()
+			return
+		}
+		// Message-mode named pipe half-closed via CloseWrite: keep attach
+		// alive until the container exits or the pipe actually breaks.
+		ticker := time.NewTicker(waitPollInterval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-attachCtx.Done():
+				return
+			case <-ticker.C:
+				if _, broken := checkPipe(); broken {
+					cancelAttach()
+					return
+				}
+			}
+		}
 	}()
 	if err := cmd.Wait(); err != nil && attachCtx.Err() == nil {
 		slog.Debug("attach ended", "container", name, "err", err)

@@ -67,54 +67,80 @@ func TestSessionReaperLifecycleAndErrors(t *testing.T) {
 }
 
 func TestSessionReaperOptInAndInFlightCreate(t *testing.T) {
+	// Direct deterministic ordering test: client exits while create is in flight,
+	// cleanup must wait until release() runs and fire immediately afterward.
+	cleaned := make(chan string, 1)
+	var exitFn func(bool)
+	r := newSessionReaper(func(sid string) { cleaned <- sid })
+	defer r.Close()
+	r.watchProcess = func(_ uint32, fn func(bool)) error {
+		exitFn = fn
+		return nil
+	}
+
+	release := r.Observe("sid-slow", 8888, true)
+	exitFn(true) // client dies mid-create
+	select {
+	case sid := <-cleaned:
+		t.Fatalf("cleanup for %q ran before in-flight create released", sid)
+	default:
+	}
+
+	release()
+	select {
+	case sid := <-cleaned:
+		if sid != "sid-slow" {
+			t.Fatalf("cleaned = %q, want sid-slow", sid)
+		}
+	default:
+		t.Fatal("cleanup did not run when in-flight create released")
+	}
+
+	// Verify opt-in and HTTP create-route detection separately.
+	for _, tc := range []struct {
+		method, path string
+		want         bool
+	}{
+		{http.MethodPost, "/v1.44/containers/create", true},
+		{http.MethodPost, "/v1.44/volumes/create", true},
+		{http.MethodPost, "/v1.44/networks/create", true},
+		{http.MethodGet, "/v1.44/containers/create", false},
+		{http.MethodPost, "/v1.44/containers/web/start", false},
+	} {
+		if got := isResourceCreate(tc.method, tc.path); got != tc.want {
+			t.Errorf("isResourceCreate(%q, %q) = %v, want %v", tc.method, tc.path, got, tc.want)
+		}
+	}
+
 	s, _ := newTestServer(t, fakewslc.Fake{
 		Routes: map[string]fakewslc.Fake{
-			"container create": {Stdout: "tc-delayed\n", Delay: 150 * time.Millisecond},
+			"container create": {Stdout: "tc-created\n"},
 		},
 	})
 	if s.reaper != nil {
 		t.Fatal("reaper should be nil until EnableSessionReaper")
 	}
 	s.EnableSessionReaper()
-
-	var exitFn func(bool)
-	started := make(chan struct{})
-	cleaned := make(chan time.Time, 1)
+	httpCleaned := make(chan string, 1)
+	var httpExit func(bool)
 	s.reaper.watchProcess = func(_ uint32, fn func(bool)) error {
-		exitFn = fn
-		close(started)
+		httpExit = fn
 		return nil
 	}
-	s.reaper.cleanup = func(sid string) {
-		if sid == "sid-slow" {
-			cleaned <- time.Now()
-		}
-	}
+	s.reaper.cleanup = func(sid string) { httpCleaned <- sid }
 
-	createDone := make(chan time.Time, 1)
-	go func() {
-		req := httptest.NewRequest(http.MethodPost, "/v1.44/containers/create", strings.NewReader(`{"Image":"alpine"}`))
-		req = req.WithContext(withClientPID(req.Context(), 8888))
-		req.Header.Set("x-tc-sid", "sid-slow")
-		s.engine.ServeHTTP(httptest.NewRecorder(), req)
-		createDone <- time.Now()
-	}()
-
-	<-started
-	go exitFn(true) // client dies mid-create
-	select {
-	case <-cleaned:
-		t.Fatal("cleanup ran before in-flight create finished")
-	case <-time.After(60 * time.Millisecond):
+	req := httptest.NewRequest(http.MethodPost, "/v1.44/containers/create", strings.NewReader(`{"Image":"alpine"}`))
+	req = req.WithContext(withClientPID(req.Context(), 9999))
+	req.Header.Set("x-tc-sid", "sid-http")
+	if w := httptest.NewRecorder(); func() int { s.engine.ServeHTTP(w, req); return w.Code }() != http.StatusCreated {
+		t.Fatalf("create status != 201")
 	}
-	finished := <-createDone
-	select {
-	case at := <-cleaned:
-		if at.Before(finished.Add(-5 * time.Millisecond)) {
-			t.Errorf("cleanup (%v) preceded create finish (%v)", at, finished)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("timed out waiting for deferred cleanup")
+	if httpExit == nil {
+		t.Fatal("middleware did not register watchProcess for x-tc-sid request")
+	}
+	httpExit(true)
+	if got := <-httpCleaned; got != "sid-http" {
+		t.Fatalf("http cleaned = %q, want sid-http", got)
 	}
 }
 

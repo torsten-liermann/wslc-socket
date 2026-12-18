@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"io"
 	"io/fs"
 	"net/http"
@@ -926,6 +927,54 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 		}
 	})
 
+	t.Run("preserves UTF-8 across chunk and write boundaries", func(t *testing.T) {
+		payload := strings.Repeat("a", 32*1024-1) + "ä€😀\n"
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: payload})
+		w := do(s, http.MethodPost, "/v1.57/build", "tar-bytes")
+		if w.Code != http.StatusOK {
+			t.Fatalf("POST /build = %d", w.Code)
+		}
+		var combined strings.Builder
+		for _, raw := range strings.Split(strings.TrimSpace(w.Body.String()), "\n") {
+			var ev struct{ Stream string }
+			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+				t.Fatalf("decode %q: %v", raw, err)
+			}
+			combined.WriteString(ev.Stream)
+		}
+		if combined.String() != payload {
+			t.Errorf("combined stream mismatch at UTF-8 boundary (contains U+FFFD: %v)", strings.ContainsRune(combined.String(), '\uFFFD'))
+		}
+
+		// Split multi-byte runes across separate Write calls.
+		var out bytes.Buffer
+		sw := &jsonStreamWriter{w: &out}
+		for _, part := range [][]byte{
+			[]byte("hi\xc3"),
+			[]byte("\xa4\xe2\x82"),
+			[]byte("\xac\xf0\x9f\x98"),
+			[]byte("\x80!"),
+		} {
+			if n, err := sw.Write(part); err != nil || n != len(part) {
+				t.Fatalf("Write(%x) = %d, %v", part, n, err)
+			}
+		}
+		if err := sw.Flush(); err != nil {
+			t.Fatalf("Flush: %v", err)
+		}
+		var joined strings.Builder
+		for _, raw := range strings.Split(strings.TrimSpace(out.String()), "\n") {
+			var ev struct{ Stream string }
+			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
+				t.Fatalf("decode %q: %v", raw, err)
+			}
+			joined.WriteString(ev.Stream)
+		}
+		if joined.String() != "hiä€😀!" {
+			t.Errorf("split writes joined = %q, want %q", joined.String(), "hiä€😀!")
+		}
+	})
+
 	t.Run("delivers output before exit and cancels on client disconnect", func(t *testing.T) {
 		s, _ := newTestServer(t, fakewslc.Fake{Stdout: "step 1\n", Delay: 10 * time.Second})
 		srv := httptest.NewServer(s.engine)
@@ -1001,6 +1050,60 @@ func TestContainerWait(t *testing.T) {
 			if got["StatusCode"] != float64(42) {
 				t.Errorf("condition=%s: StatusCode = %v, want 42", cond, got["StatusCode"])
 			}
+		}
+	})
+
+	t.Run("ignores historical exit from same name or earlier in same second", func(t *testing.T) {
+		started := time.Date(2026, 12, 18, 12, 0, 0, 900_000_000, time.UTC)
+		oldSameName := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"old-id","Attributes":{"name":"web","exitCode":"7"}}}`,
+			started.Unix(), started.Add(-800*time.Millisecond).UnixNano())
+		oldSameID := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"new-id","Attributes":{"name":"web","exitCode":"9"}}}`,
+			started.Unix(), started.Add(-200*time.Millisecond).UnixNano())
+		currentDie := fmt.Sprintf(`{"Type":"container","Action":"die","time":%d,"timeNano":%d,"Actor":{"ID":"new-id","Attributes":{"name":"web","exitCode":"0"}}}`,
+			started.Unix(), started.Add(50*time.Millisecond).UnixNano())
+
+		s, rec := newTestServer(t, fakewslc.Fake{
+			Routes: map[string]fakewslc.Fake{
+				"container inspect": {Stdout: fmt.Sprintf(`[{"Id":"new-id","Name":"/web","State":{"Running":true,"Status":"running","StartedAt":%q,"ExitCode":0}}]`, started.Format(time.RFC3339Nano))},
+				"events":            {Stdout: strings.Join([]string{oldSameName, oldSameID, currentDie}, "\n") + "\n"},
+			},
+		})
+		w := do(s, http.MethodPost, "/v1.57/containers/web/wait", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("wait = %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		if got["StatusCode"] != float64(0) || got["Error"] != nil {
+			t.Errorf("wait = %v, want StatusCode 0 and nil Error", got)
+		}
+		if calls := rec.Calls(); len(calls) < 2 || !slices.Contains(calls[1], "container=new-id") {
+			t.Errorf("events calls = %q, want --filter container=new-id", calls)
+		}
+	})
+
+	t.Run("reports error when event stream fails or ends without terminal event", func(t *testing.T) {
+		for name, evFake := range map[string]fakewslc.Fake{
+			"events exit 1": {ExitCode: 1},
+			"events stderr": {Stderr: "WSLC_E_EVENTS_LOST\n", ExitCode: 1},
+			"eof no exit":   {Stdout: `{"Type":"container","Action":"start","Actor":{"ID":"cid-1","Attributes":{"name":"web"}}}` + "\n"},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s, _ := newTestServer(t, fakewslc.Fake{
+					Routes: map[string]fakewslc.Fake{
+						"container inspect": {Stdout: `[{"Id":"cid-1","Name":"/web","State":{"Running":true,"Status":"running","ExitCode":0}}]`},
+						"events":            evFake,
+					},
+				})
+				w := do(s, http.MethodPost, "/v1.57/containers/web/wait", "")
+				if w.Code != http.StatusOK {
+					t.Fatalf("wait = %d: %s", w.Code, w.Body)
+				}
+				got := decode[map[string]any](t, w)
+				errObj, _ := got["Error"].(map[string]any)
+				if str(errObj["Message"]) == "" {
+					t.Fatalf("wait = %v, want non-empty Error.Message", got)
+				}
+			})
 		}
 	})
 }

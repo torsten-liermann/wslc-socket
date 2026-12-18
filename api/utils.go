@@ -161,8 +161,10 @@ func containerRowName(o map[string]any) string {
 		}
 	}
 	for _, key := range []string{"Names", "Name", "ID", "Id"} {
-		if n := strings.TrimPrefix(str(o[key]), "/"); n != "" {
-			return n
+		if s, ok := o[key].(string); ok {
+			if n := strings.TrimPrefix(s, "/"); n != "" {
+				return n
+			}
 		}
 	}
 	return ""

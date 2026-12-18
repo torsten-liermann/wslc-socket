@@ -264,6 +264,44 @@ func TestContainerAttachCancelsChildOnDisconnect(t *testing.T) {
 	}
 }
 
+func TestContainerAttachPreservesCloseWriteWithStdin(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+			"container attach":  {Stdout: "pong\n"},
+		},
+	})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdin=1&stdout=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\nping\n")
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
+	}
+
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read after CloseWrite: %v", err)
+	}
+	_, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	o, _ := readFrames(t, body)
+	if o != "pong\n" {
+		t.Errorf("stdout = %q, want pong\\n", o)
+	}
+	if got := string(rec.LastStdin()); got != "ping\n" {
+		t.Errorf("stdin = %q, want ping\\n", got)
+	}
+}
+
 func TestContainerArchivePutLargeBody(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 	body := strings.Repeat("x", 4<<20)

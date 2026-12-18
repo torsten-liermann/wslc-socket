@@ -334,31 +334,32 @@ func (s *Server) systemPrune(c *gin.Context) {
 		return
 	}
 	parsed, err := parseFilters(c.Query("filters"))
-	if err == nil {
-		var filters []string
-		filters, err = buildPruneFilterArgs(parsed, "until", "label", "label!")
-		if err == nil {
-			args := append([]string{"--force"}, filters...)
-			fns := []func(...string) (string, error){s.WSL.ContainerPrune, s.WSL.ImagePrune, s.WSL.NetworkPrune}
-			if len(parsed["until"]) == 0 {
-				fns = append(fns, s.WSL.VolumePrune)
-			}
-			outs := make([]string, 4)
-			for i, fn := range fns {
-				if outs[i], err = fn(args...); err != nil {
-					c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
-					return
-				}
-			}
-			c.JSON(http.StatusOK, gin.H{
-				"ContainersDeleted": parsePrunedItems(outs[0]),
-				"ImagesDeleted":     parsePrunedImages(outs[1]),
-				"NetworksDeleted":   parsePrunedItems(outs[2]),
-				"VolumesDeleted":    parsePrunedItems(outs[3]),
-				"SpaceReclaimed":    parseReclaimedSpace(outs[0]) + parseReclaimedSpace(outs[1]) + parseReclaimedSpace(outs[3]),
-			})
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	filters, err := buildPruneFilterArgs(parsed, "until", "label", "label!")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	args := append([]string{"--force"}, filters...)
+	fns := []func(...string) (string, error){s.WSL.ContainerPrune, s.WSL.ImagePrune, s.WSL.NetworkPrune}
+	if len(parsed["until"]) == 0 {
+		fns = append(fns, s.WSL.VolumePrune)
+	}
+	outs := make([]string, 4)
+	for i, fn := range fns {
+		if outs[i], err = fn(args...); err != nil {
+			c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
 			return
 		}
 	}
-	c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+	c.JSON(http.StatusOK, gin.H{
+		"ContainersDeleted": parsePrunedItems(outs[0]),
+		"ImagesDeleted":     parsePrunedImages(outs[1]),
+		"NetworksDeleted":   parsePrunedItems(outs[2]),
+		"VolumesDeleted":    parsePrunedItems(outs[3]),
+		"SpaceReclaimed":    parseReclaimedSpace(outs[0]) + parseReclaimedSpace(outs[1]) + parseReclaimedSpace(outs[3]),
+	})
 }

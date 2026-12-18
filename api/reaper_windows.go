@@ -12,17 +12,26 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
+var (
+	kernel32DLL                     = windows.NewLazySystemDLL("kernel32.dll")
+	procGetNamedPipeClientProcessId = kernel32DLL.NewProc("GetNamedPipeClientProcessId")
+	procPeekNamedPipe               = kernel32DLL.NewProc("PeekNamedPipe")
+)
 
 const processPollInterval = 500 * time.Millisecond
 
-func clientProcessID(conn net.Conn) (uint32, bool) {
+func connFd(conn net.Conn) (uintptr, bool) {
 	fc, ok := conn.(interface{ Fd() uintptr })
 	if !ok {
 		return 0, false
 	}
 	fd := fc.Fd()
-	if fd == 0 || fd == ^uintptr(0) {
+	return fd, fd != 0 && fd != ^uintptr(0)
+}
+
+func clientProcessID(conn net.Conn) (uint32, bool) {
+	fd, ok := connFd(conn)
+	if !ok {
 		return 0, false
 	}
 	var pid uint32
@@ -30,6 +39,24 @@ func clientProcessID(conn net.Conn) (uint32, bool) {
 		return 0, false
 	}
 	return pid, true
+}
+
+// namedPipeState reports whether conn is a Windows named pipe and whether the
+// client end is already broken (e.g. closed or crashed, as opposed to an
+// allowed message-mode CloseWrite).
+func namedPipeState(conn net.Conn) (isPipe, broken bool) {
+	fd, ok := connFd(conn)
+	if !ok {
+		return false, false
+	}
+	r1, _, err := procPeekNamedPipe.Call(fd, 0, 0, 0, 0, 0)
+	if r1 != 0 {
+		return true, false
+	}
+	if errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED) {
+		return true, true
+	}
+	return false, false
 }
 
 // processWaiter shares one manual-reset stop event across all watched PIDs so
