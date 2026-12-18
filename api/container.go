@@ -575,6 +575,7 @@ func (s *Server) containerWait(c *gin.Context) {
 	ctx := c.Request.Context()
 	seen := false
 	seenRunning := false
+	lastExitCode := 0
 
 	done := func(code int) {
 		_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": code, "Error": nil})
@@ -589,7 +590,7 @@ func (s *Server) containerWait(c *gin.Context) {
 				return
 			}
 			// Container disappeared after we saw it (e.g. --rm or removed).
-			done(0)
+			done(lastExitCode)
 			return
 		}
 		if !seen {
@@ -615,6 +616,7 @@ func (s *Server) containerWait(c *gin.Context) {
 			if v, ok := state["ExitCode"].(float64); ok {
 				exitCode = int(v)
 			}
+			lastExitCode = exitCode
 			switch condition {
 			case "not-running":
 				if !running {
@@ -930,19 +932,59 @@ func (s *Server) containerAttach(c *gin.Context) {
 	// "unrecognized stream". Frame stdout and stderr like exec does.
 	writeHijackHeader(c, bufrw, multiplexedStream)
 
+	wantStdin := isTruthy(c.Query("stdin"))
+	wantStdout, wantStderr := streamSelection(c)
+
 	// Spawn `wslc container attach NAME` and pipe conn <-> process.
 	var mu sync.Mutex
+	waited := s.awaitStart(c.Request.Context(), name)
 	cmd := s.WSL.Command("container", "attach", name)
-	if s.awaitStart(c.Request.Context(), name) {
+	if waited {
 		// wslc attaches only to running containers, but docker run attaches
 		// before it starts the container. Follow the logs from the beginning
 		// instead, so a short-lived container loses no output (no stdin).
 		cmd = s.WSL.Command("container", "logs", "--follow", name)
 	}
-	cmd.Stdin = bufrw
-	cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
-	cmd.Stderr = stdFrameWriter{mu: &mu, w: conn, stream: 2}
-	if err := cmd.Run(); err != nil {
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if wantStdout {
+		cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
+	}
+	if wantStderr {
+		cmd.Stderr = stdFrameWriter{mu: &mu, w: conn, stream: 2}
+	}
+
+	// Feed stdin from our own goroutine instead of cmd.Stdin: exec.Cmd waits
+	// for its stdin copier, so a client that never closes its write side
+	// (such as `docker run --rm`) would hang after the process exits.
+	var stdinPipe io.WriteCloser
+	if !waited && wantStdin {
+		if p, err := cmd.StdinPipe(); err == nil {
+			stdinPipe = p
+		}
+	}
+	if err := cmd.Start(); err != nil {
+		slog.Debug("attach start failed", "container", name, "err", err)
+		return
+	}
+	if stdinPipe != nil {
+		go func() {
+			_, _ = io.Copy(stdinPipe, bufrw)
+			_ = stdinPipe.Close()
+		}()
+	}
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.Request.Context().Done():
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-done:
+		}
+	}()
+	if err := cmd.Wait(); err != nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
 }

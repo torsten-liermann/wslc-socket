@@ -194,6 +194,39 @@ func TestExecInspectAndResizeUnknown(t *testing.T) {
 	}
 }
 
+// docker run --rm attaches before the container exits and keeps the hijacked
+// socket open while waiting for the server to finish; attach must close the
+// connection once the wslc child exits rather than waiting on client stdin.
+func TestContainerAttachDoesNotHangOnOpenSocket(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: "hello\n", Stderr: "warn\n", SkipStdin: true})
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("attach hung or failed: %v", err)
+	}
+	head, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	if !bytes.HasPrefix(head, []byte("HTTP/1.1 101")) || !bytes.Contains(head, []byte(multiplexedStream)) {
+		t.Errorf("response head = %q", head)
+	}
+	o, e := readFrames(t, body)
+	if o != "hello\n" || e != "warn\n" {
+		t.Errorf("stdout=%q stderr=%q, want hello and warn", o, e)
+	}
+}
+
 func TestContainerArchivePutLargeBody(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 	body := strings.Repeat("x", 4<<20)
