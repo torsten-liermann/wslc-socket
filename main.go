@@ -108,11 +108,12 @@ func listenEndpoint(endpoint string) (net.Listener, string, error) {
 
 // options are the server flags, shared by the console run and the service.
 type options struct {
-	addr        string
-	linuxEngine bool
-	wsl         string
-	session     string
-	debug       bool
+	addr               string
+	linuxEngine        bool
+	wsl                string
+	session            string
+	reapTestcontainers bool
+	debug              bool
 }
 
 func newFlagSet(name string, o *options) *flag.FlagSet {
@@ -124,6 +125,8 @@ func newFlagSet(name string, o *options) *flag.FlagSet {
 	fs.StringVar(&o.wsl, "wsl", "", "WSL path or executable (default: wslc.exe)")
 	fs.StringVar(&o.session, "session", "",
 		"wslc session to use, e.g. wslc-cli-<user> (default: wslc picks one by elevation)")
+	fs.BoolVar(&o.reapTestcontainers, "reap-testcontainers", false,
+		"Clean up Testcontainers session resources when their named-pipe client process exits")
 	fs.BoolVar(&o.debug, "debug", false, "Log every request and wslc call, plus gin's debug output")
 	return fs
 }
@@ -140,6 +143,9 @@ func (o options) args() []string {
 	}
 	if o.session != "" {
 		args = append(args, "-session", o.session)
+	}
+	if o.reapTestcontainers {
+		args = append(args, "-reap-testcontainers")
 	}
 	if o.debug {
 		args = append(args, "-debug")
@@ -214,6 +220,9 @@ func run(ctx context.Context, o options) error {
 	api.Build = buildInfo()
 	server := api.CreateServer(o.wsl)
 	defer server.Close()
+	if o.reapTestcontainers {
+		server.EnableSessionReaper()
+	}
 	server.WSL.Session = o.session
 	bin := server.WSL.BinaryOrDefault()
 	slog.Info("starting", "version", version, "wslc", bin, "session", o.session)

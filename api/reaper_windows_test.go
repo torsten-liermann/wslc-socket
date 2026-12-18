@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sync"
 	"testing"
 	"time"
 
@@ -21,20 +22,15 @@ func TestClientProcessIDOverNamedPipe(t *testing.T) {
 	defer ln.Close()
 
 	pidCh := make(chan uint32, 1)
-	errCh := make(chan error, 1)
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
-			errCh <- err
 			return
 		}
 		defer conn.Close()
-		pid, ok := clientProcessID(conn)
-		if !ok {
-			errCh <- fmt.Errorf("clientProcessID returned ok=false")
-			return
+		if pid, ok := clientProcessID(conn); ok {
+			pidCh <- pid
 		}
-		pidCh <- pid
 	}()
 
 	clientConn, err := winio.DialPipe(pipePath, nil)
@@ -44,8 +40,6 @@ func TestClientProcessIDOverNamedPipe(t *testing.T) {
 	defer clientConn.Close()
 
 	select {
-	case err := <-errCh:
-		t.Fatal(err)
 	case pid := <-pidCh:
 		if pid != uint32(os.Getpid()) {
 			t.Errorf("clientProcessID = %d, want %d", pid, os.Getpid())
@@ -55,43 +49,41 @@ func TestClientProcessIDOverNamedPipe(t *testing.T) {
 	}
 }
 
-func TestWatchProcessExitAndSnapshotFallback(t *testing.T) {
+func TestProcessWaiterExitAndCleanShutdown(t *testing.T) {
 	cmd := exec.Command("ping.exe", "-n", "30", "127.0.0.1")
 	if err := cmd.Start(); err != nil {
 		t.Fatalf("start ping.exe: %v", err)
 	}
 	pid := uint32(cmd.Process.Pid)
-	defer func() {
-		_ = cmd.Process.Kill()
-		_ = cmd.Wait()
-	}()
+	defer func() { _ = cmd.Process.Kill(); _ = cmd.Wait() }()
 
-	stop := make(chan struct{})
-	defer close(stop)
+	// Close cancels an active waiter cleanly before destroying stopEvt.
+	r := newSessionReaper(func(string) { t.Error("unexpected cleanup on Close") })
+	r.Observe("sid-close", pid, false)()
+	r.Close()
 
-	handleExited, err := watchProcessExit(pid, stop)
-	if err != nil {
-		t.Fatalf("watchProcessExit: %v", err)
+	w := newProcessWaiter()
+	var wg sync.WaitGroup
+	handleCh, pollCh := make(chan bool, 1), make(chan bool, 1)
+	wg.Add(2)
+	if err := w.Watch(pid, func(ok bool) { defer wg.Done(); handleCh <- ok }); err != nil {
+		t.Fatalf("Watch: %v", err)
 	}
-	pollExited, err := pollProcessSnapshot(pid, stop)
-	if err != nil {
-		t.Fatalf("pollProcessSnapshot: %v", err)
+	if err := w.pollSnapshot(pid, func(ok bool) { defer wg.Done(); pollCh <- ok }); err != nil {
+		t.Fatalf("pollSnapshot: %v", err)
 	}
+	defer func() { w.SignalStop(); wg.Wait(); w.Destroy() }()
 
-	if err := cmd.Process.Kill(); err != nil {
-		t.Fatalf("Kill: %v", err)
-	}
+	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
-
-	select {
-	case <-handleExited:
-	case <-time.After(3 * time.Second):
-		t.Fatal("watchProcessExit did not signal after child exit")
-	}
-
-	select {
-	case <-pollExited:
-	case <-time.After(3 * time.Second):
-		t.Fatal("pollProcessSnapshot did not signal after child exit")
+	for name, ch := range map[string]chan bool{"Watch": handleCh, "pollSnapshot": pollCh} {
+		select {
+		case ok := <-ch:
+			if !ok {
+				t.Errorf("%s reported exited=false", name)
+			}
+		case <-time.After(3 * time.Second):
+			t.Fatalf("%s did not signal after child exit", name)
+		}
 	}
 }

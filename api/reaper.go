@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log/slog"
+	"net/http"
 	"strings"
 	"sync"
 
@@ -28,196 +29,184 @@ func clientPIDFromContext(ctx context.Context) (uint32, bool) {
 
 var errProcessGone = errors.New("client process already exited")
 
-// sessionReaper tracks Testcontainers session IDs (sent via x-tc-sid) and the
-// Windows client PIDs connected to the named pipe. When the last observed
-// client process for a session exits (including abrupt termination), it cleans
-// up containers, networks, and volumes carrying that exact sessionId label.
+type sessionState struct {
+	pids     map[uint32]struct{}
+	inFlight int
+	exited   bool
+}
+
+// sessionReaper tracks Testcontainers sessions (x-tc-sid) by named-pipe client
+// PID and removes only resources carrying that exact sessionId label once all
+// watched client PIDs have exited and any in-flight create calls have returned.
 type sessionReaper struct {
 	mu           sync.Mutex
-	sessions     map[string]map[uint32]struct{}
-	watchProcess func(pid uint32, stop <-chan struct{}) (<-chan struct{}, error)
+	closed       bool
+	sessions     map[string]*sessionState
+	waiter       *processWaiter
+	watchProcess func(pid uint32, onDone func(exited bool)) error
 	cleanup      func(sessionID string)
-	done         chan struct{}
 	stopOnce     sync.Once
+	wg           sync.WaitGroup
 }
 
 func newSessionReaper(cleanup func(sessionID string)) *sessionReaper {
+	w := newProcessWaiter()
 	return &sessionReaper{
-		sessions:     make(map[string]map[uint32]struct{}),
-		watchProcess: watchProcessExit,
+		sessions:     make(map[string]*sessionState),
+		waiter:       w,
+		watchProcess: w.Watch,
 		cleanup:      cleanup,
-		done:         make(chan struct{}),
 	}
 }
 
 func (r *sessionReaper) Close() {
 	r.stopOnce.Do(func() {
-		close(r.done)
+		r.mu.Lock()
+		r.closed = true
+		r.mu.Unlock()
+		r.waiter.SignalStop()
+		r.wg.Wait()
+		r.waiter.Destroy()
 	})
 }
 
-// Observe associates a Testcontainers session ID with the connected client PID
-// and begins watching the process if not already tracked for this session.
-func (r *sessionReaper) Observe(sessionID string, pid uint32) {
+func isResourceCreate(method, path string) bool {
+	return method == http.MethodPost && (strings.HasSuffix(path, "/containers/create") ||
+		strings.HasSuffix(path, "/volumes/create") ||
+		strings.HasSuffix(path, "/networks/create"))
+}
+
+// Observe tracks sessionID/pid and, when isCreate is true, returns a release
+// callback that defers cleanup until the create handler completes.
+func (r *sessionReaper) Observe(sessionID string, pid uint32, isCreate bool) func() {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" || pid == 0 {
-		return
+		return func() {}
 	}
-	select {
-	case <-r.done:
-		return
-	default:
-	}
-
 	r.mu.Lock()
-	pids := r.sessions[sessionID]
-	if pids != nil {
-		if _, exists := pids[pid]; exists {
-			r.mu.Unlock()
-			return
-		}
-	} else {
-		pids = make(map[uint32]struct{})
-		r.sessions[sessionID] = pids
+	if r.closed {
+		r.mu.Unlock()
+		return func() {}
 	}
-	pids[pid] = struct{}{}
+	st := r.sessions[sessionID]
+	if st == nil {
+		st = &sessionState{pids: map[uint32]struct{}{}}
+		r.sessions[sessionID] = st
+	}
+	if isCreate {
+		st.inFlight++
+	}
+	_, exists := st.pids[pid]
+	if !exists {
+		st.pids[pid] = struct{}{}
+		r.wg.Add(1)
+	}
 	r.mu.Unlock()
 
-	exited, err := r.watchProcess(pid, r.done)
-	if errors.Is(err, errProcessGone) {
-		go r.onProcessExit(sessionID, pid)
-		return
+	release := func() {}
+	if isCreate {
+		release = func() { r.finishSession(sessionID, 0, true) }
 	}
-	if err != nil {
+	if exists {
+		return release
+	}
+
+	err := r.watchProcess(pid, func(exited bool) {
+		defer r.wg.Done()
+		if exited {
+			r.finishSession(sessionID, pid, false)
+		}
+	})
+	if errors.Is(err, errProcessGone) {
+		go func() {
+			defer r.wg.Done()
+			r.finishSession(sessionID, pid, false)
+		}()
+	} else if err != nil {
 		slog.Debug("unable to watch testcontainers client process", "session_id", sessionID, "pid", pid, "err", err)
 		r.mu.Lock()
 		if cur := r.sessions[sessionID]; cur != nil {
-			delete(cur, pid)
-			if len(cur) == 0 {
+			delete(cur.pids, pid)
+			if len(cur.pids) == 0 && cur.inFlight == 0 && !cur.exited {
 				delete(r.sessions, sessionID)
 			}
 		}
 		r.mu.Unlock()
-		return
+		r.wg.Done()
 	}
-
-	slog.Debug("watching testcontainers session", "session_id", sessionID, "pid", pid)
-	go func() {
-		select {
-		case <-exited:
-			r.onProcessExit(sessionID, pid)
-		case <-r.done:
-		}
-	}()
+	return release
 }
 
-func (r *sessionReaper) onProcessExit(sessionID string, pid uint32) {
+func (r *sessionReaper) finishSession(sessionID string, exitedPID uint32, endCreate bool) {
 	r.mu.Lock()
-	pids := r.sessions[sessionID]
-	if pids == nil {
+	st := r.sessions[sessionID]
+	if st == nil {
 		r.mu.Unlock()
 		return
 	}
-	delete(pids, pid)
-	if len(pids) > 0 {
-		r.mu.Unlock()
-		return
+	if endCreate && st.inFlight > 0 {
+		st.inFlight--
 	}
-	delete(r.sessions, sessionID)
+	if exitedPID != 0 {
+		delete(st.pids, exitedPID)
+		if len(st.pids) == 0 {
+			st.exited = true
+		}
+	}
+	idle := st.inFlight == 0 && len(st.pids) == 0
+	shouldClean := idle && st.exited && !r.closed
+	if idle {
+		delete(r.sessions, sessionID)
+	}
 	r.mu.Unlock()
 
-	slog.Info("testcontainers client exited, cleaning up session", "session_id", sessionID, "pid", pid)
-	r.cleanup(sessionID)
-}
-
-func hasSessionLabel(row map[string]any, sessionID string) bool {
-	if sessionID == "" {
-		return false
+	if shouldClean {
+		slog.Info("cleaning up testcontainers session", "session_id", sessionID)
+		r.cleanup(sessionID)
 	}
-	return normalizeStringMap(row["Labels"])[testcontainersSessionLabel] == sessionID
-}
-
-func containerListTarget(row map[string]any) string {
-	if list, ok := row["Names"].([]any); ok && len(list) > 0 {
-		if n := strings.TrimPrefix(str(list[0]), "/"); n != "" {
-			return n
-		}
-	}
-	if n := strings.TrimPrefix(str(row["Names"]), "/"); n != "" {
-		return n
-	}
-	if n := strings.TrimPrefix(str(row["Name"]), "/"); n != "" {
-		return n
-	}
-	if id := str(row["ID"]); id != "" {
-		return id
-	}
-	return str(row["Id"])
 }
 
 // cleanupSession removes only containers, networks, and volumes carrying the
-// exact org.testcontainers.sessionId=<sessionID> label. Containers are force-
-// removed first (with anonymous volumes) so attached networks and volumes can
-// be removed afterward. Nothing is removed without an exact label match.
+// exact org.testcontainers.sessionId=<sessionID> label. Containers are removed
+// without --volumes so unlabeled attached/anonymous volumes are never removed.
 func (s *Server) cleanupSession(sessionID string) {
 	sessionID = strings.TrimSpace(sessionID)
 	if sessionID == "" {
 		return
 	}
-	labelFilter := "label=" + testcontainersSessionLabel + "=" + sessionID
-
-	if out, err := s.WSL.ContainerList("--all", "--format", "json", "--filter", labelFilter); err != nil {
-		slog.Warn("session cleanup: list containers failed", "session_id", sessionID, "err", err)
-	} else if rows, err := parseJSONLines(out); err == nil {
-		for _, row := range rows {
-			if !hasSessionLabel(row, sessionID) {
-				continue
-			}
-			target := containerListTarget(row)
-			if target == "" {
-				continue
-			}
-			if _, err := s.WSL.ContainerRemove(target, true, "--volumes"); err != nil {
-				slog.Debug("session cleanup: remove container failed", "session_id", sessionID, "container", target, "err", err)
-			}
-			s.Store.Forget(common.Sha256Hex(target))
+	filter := "label=" + testcontainersSessionLabel + "=" + sessionID
+	clean := func(kind string, out string, err error, target func(map[string]any) string, rm func(string) error) {
+		if err != nil {
+			slog.Warn("session cleanup: list failed", "kind", kind, "session_id", sessionID, "err", err)
+			return
 		}
-	}
-
-	if out, err := s.WSL.NetworkList("--format", "json", "--filter", labelFilter); err != nil {
-		slog.Warn("session cleanup: list networks failed", "session_id", sessionID, "err", err)
-	} else if rows, err := parseJSONLines(out); err == nil {
+		rows, _ := parseJSONLines(out)
 		for _, row := range rows {
-			if !hasSessionLabel(row, sessionID) {
+			if normalizeStringMap(row["Labels"])[testcontainersSessionLabel] != sessionID {
 				continue
 			}
-			target := str(row["Name"])
-			if target == "" {
-				target = str(row["ID"])
-			}
-			if target == "" {
-				continue
-			}
-			if _, err := s.WSL.NetworkRemove(target); err != nil {
-				slog.Debug("session cleanup: remove network failed", "session_id", sessionID, "network", target, "err", err)
+			if t := target(row); t != "" {
+				if err := rm(t); err != nil {
+					slog.Debug("session cleanup: remove failed", "kind", kind, "session_id", sessionID, "target", t, "err", err)
+				}
 			}
 		}
 	}
 
-	if out, err := s.WSL.VolumeList("--format", "json", "--filter", labelFilter); err != nil {
-		slog.Warn("session cleanup: list volumes failed", "session_id", sessionID, "err", err)
-	} else if rows, err := parseJSONLines(out); err == nil {
-		for _, row := range rows {
-			if !hasSessionLabel(row, sessionID) {
-				continue
-			}
-			name := str(row["Name"])
-			if name == "" {
-				continue
-			}
-			if _, err := s.WSL.VolumeRemove(name, false); err != nil {
-				slog.Debug("session cleanup: remove volume failed", "session_id", sessionID, "volume", name, "err", err)
-			}
+	out, err := s.WSL.ContainerList("--all", "--format", "json", "--filter", filter)
+	clean("container", out, err, containerRowName, func(t string) error {
+		_, err := s.WSL.ContainerRemove(t, true)
+		s.Store.Forget(common.Sha256Hex(t))
+		return err
+	})
+	out, err = s.WSL.NetworkList("--format", "json", "--filter", filter)
+	clean("network", out, err, func(r map[string]any) string {
+		if n := str(r["Name"]); n != "" {
+			return n
 		}
-	}
+		return str(r["ID"])
+	}, func(t string) error { _, err := s.WSL.NetworkRemove(t); return err })
+	out, err = s.WSL.VolumeList("--format", "json", "--filter", filter)
+	clean("volume", out, err, func(r map[string]any) string { return str(r["Name"]) },
+		func(t string) error { _, err := s.WSL.VolumeRemove(t, false); return err })
 }

@@ -28,7 +28,7 @@ go build -trimpath -ldflags "-s -w -X main.version=dev" -o wslc-socket.exe .
 ## Usage
 
 ```
-wslc-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-debug] [-version]
+wslc-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-reap-testcontainers] [-debug] [-version]
 ```
 
 | Flag | Default | What it does |
@@ -36,6 +36,7 @@ wslc-socket.exe [-addr <endpoint>] [-linux-engine] [-wsl <path>] [-debug] [-vers
 | `-addr` | `\\.\pipe\docker_engine` | Where to listen. Accepts a named pipe (`\\.\pipe\name` or `npipe:////./pipe/name`), `tcp://host:port`, or a bare `host:port`. |
 | `-linux-engine` | off | Also listen on `\\.\pipe\dockerDesktopLinuxEngine`, the pipe Docker Desktop's Linux context uses. |
 | `-wsl` | `wslc.exe` | Path to the `wslc` executable. |
+| `-reap-testcontainers` | off | Track Testcontainers sessions (`x-tc-sid`) by named-pipe client PID and remove containers, networks, and volumes matching that exact `org.testcontainers.sessionId` label when the client process exits. |
 | `-debug` | off | Log every request and every `wslc` call (arguments, duration, stderr on failure), plus gin's route table. `--env` values are masked as `KEY=***`. Without it the shim logs startup, the listen addresses and requests that fail with a 5xx. |
 | `-version` | | Print the build version and exit. |
 

@@ -64,13 +64,14 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		Store:  storage.NewStore(),
 		WSL:    wslc.NewWSLContainer(wslBin),
 	}
-	s.reaper = newSessionReaper(s.cleanupSession)
 
 	s.engine.Use(func(c *gin.Context) {
 		writeDefaultHeader(c.Header)
-		if sid := strings.TrimSpace(c.GetHeader(testcontainersSessionHeader)); sid != "" {
-			if pid, ok := clientPIDFromContext(c.Request.Context()); ok {
-				s.reaper.Observe(sid, pid)
+		if s.reaper != nil {
+			if sid := strings.TrimSpace(c.GetHeader(testcontainersSessionHeader)); sid != "" {
+				if pid, ok := clientPIDFromContext(c.Request.Context()); ok {
+					defer s.reaper.Observe(sid, pid, isResourceCreate(c.Request.Method, c.Request.URL.Path))()
+				}
 			}
 		}
 		c.Next()
@@ -175,6 +176,14 @@ func (s *Server) Listen(listener net.Listener) error {
 		},
 	}
 	return srv.Serve(listener)
+}
+
+// EnableSessionReaper enables cleanup of Testcontainers session resources
+// when their named-pipe client process exits. Call before Listen.
+func (s *Server) EnableSessionReaper() {
+	if s.reaper == nil {
+		s.reaper = newSessionReaper(s.cleanupSession)
+	}
 }
 
 // Close releases background resources held by the server, such as active
