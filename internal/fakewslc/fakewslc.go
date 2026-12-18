@@ -55,6 +55,14 @@ func Main() {
 			}
 		}
 	}
+	if cfg.WriteOutput != "" {
+		for i := 1; i+1 < len(os.Args); i++ {
+			if os.Args[i] == "--output" {
+				_ = os.WriteFile(os.Args[i+1], []byte(cfg.WriteOutput), 0o600)
+				break
+			}
+		}
+	}
 	if cfg.Stdout != "" {
 		_, _ = os.Stdout.WriteString(cfg.Stdout)
 	}
@@ -76,6 +84,8 @@ type Fake struct {
 	SkipStdin bool
 	// Delay sleeps before exiting (after writing output).
 	Delay time.Duration
+	// WriteOutput writes its content to the path following --output, if any.
+	WriteOutput string
 	// Routes overrides Fake when strings.Join(args, " ") matches a key prefix.
 	Routes map[string]Fake
 }

@@ -2,7 +2,9 @@ package api
 
 import (
 	"bufio"
+	"crypto/rand"
 	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -42,6 +44,38 @@ func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
 	_, _ = w.Write(b)
 	if flusher != nil {
 		flusher.Flush()
+	}
+}
+
+func randomContainerName() string {
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	return "wslc-" + hex.EncodeToString(b[:])
+}
+
+func closeWrite(conn net.Conn) {
+	if cw, ok := conn.(interface{ CloseWrite() error }); ok {
+		_ = cw.CloseWrite()
+	}
+}
+
+// wslcErrorStatus maps WSLC's language-independent Win32/WSLC error codes
+// to the corresponding Docker Engine HTTP status code.
+func wslcErrorStatus(err error) int {
+	if err == nil {
+		return http.StatusOK
+	}
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "WSLC_E_IMAGE_NOT_FOUND"),
+		strings.Contains(msg, "WSLC_E_CONTAINER_NOT_FOUND"),
+		strings.Contains(msg, "ERROR_PATH_NOT_FOUND"):
+		return http.StatusNotFound
+	case strings.Contains(msg, "ERROR_ALREADY_EXISTS"),
+		strings.Contains(msg, "ERROR_SHARING_VIOLATION"):
+		return http.StatusConflict
+	default:
+		return http.StatusInternalServerError
 	}
 }
 

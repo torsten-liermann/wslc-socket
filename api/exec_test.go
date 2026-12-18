@@ -303,6 +303,68 @@ func TestContainerAttachPreservesCloseWriteWithStdin(t *testing.T) {
 	}
 }
 
+func TestContainerAttachExitsOnFailedStart(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container inspect": {Stdout: `[{"State":{"Status":"created"}}]`},
+			"container start":   {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
+		},
+	})
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/bad/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+
+	// Read the 101 header so we know watchStart is registered, then trigger a failed start.
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if err != nil || !bytes.Contains(buf[:n], []byte("101 UPGRADED")) {
+		t.Fatalf("attach header = %q, err = %v", buf[:n], err)
+	}
+	if w := do(s, http.MethodPost, "/v1.57/containers/bad/start", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("start status = %d, want 500", w.Code)
+	}
+	rest, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("attach hung after failed start: %v", err)
+	}
+	if len(rest) != 0 {
+		t.Errorf("unexpected attach body after failed start: %q", rest)
+	}
+	for _, call := range rec.Calls() {
+		if len(call) >= 2 && call[0] == "container" && call[1] == "logs" {
+			t.Errorf("container logs must not run after failed start: %q", call)
+		}
+	}
+}
+
+func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create": {Stdout: "rmfail\n"},
+			"container start":  {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
+			"container rm":     {},
+		},
+	})
+	w := do(s, http.MethodPost, "/v1.57/containers/create?name=rmfail", `{"Image":"alpine","HostConfig":{"AutoRemove":true}}`)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", w.Code, w.Body)
+	}
+	id := decode[map[string]any](t, w)["Id"].(string)
+	if w := do(s, http.MethodPost, "/v1.57/containers/"+id+"/start", ""); w.Code != http.StatusInternalServerError {
+		t.Fatalf("start = %d, want 500", w.Code)
+	}
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "rmfail"}) {
+		t.Errorf("last call = %q, want forced rm of AutoRemove container", got)
+	}
+}
+
 func TestContainerArchivePutLargeBody(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 	body := strings.Repeat("x", 4<<20)

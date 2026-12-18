@@ -149,6 +149,7 @@ func (s *Server) execStart(c *gin.Context) {
 	writeHijackHeader(c, bufrw, contentType)
 
 	code := s.runExec(execID, cfg, bufrw, conn)
+	closeWrite(conn)
 	slog.Debug("exec ended", "exec", execID, "container", cfg.Container, "exit", code)
 }
 

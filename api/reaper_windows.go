@@ -12,9 +12,30 @@ import (
 	"golang.org/x/sys/windows"
 )
 
-var procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
+var (
+	procGetNamedPipeClientProcessId = windows.NewLazySystemDLL("kernel32.dll").NewProc("GetNamedPipeClientProcessId")
+	procPeekNamedPipe               = windows.NewLazySystemDLL("kernel32.dll").NewProc("PeekNamedPipe")
+)
 
 const processPollInterval = 500 * time.Millisecond
+
+// isPipeBroken reports whether a Windows named pipe connection has lost its
+// peer (e.g. abrupt client kill) as opposed to a clean CloseWrite half-close.
+func isPipeBroken(conn net.Conn) bool {
+	fc, ok := conn.(interface{ Fd() uintptr })
+	if !ok {
+		return false
+	}
+	fd := fc.Fd()
+	if fd == 0 || fd == ^uintptr(0) {
+		return false
+	}
+	r1, _, err := procPeekNamedPipe.Call(fd, 0, 0, 0, 0, 0)
+	if r1 != 0 {
+		return false
+	}
+	return errors.Is(err, windows.ERROR_BROKEN_PIPE) || errors.Is(err, windows.ERROR_PIPE_NOT_CONNECTED)
+}
 
 func clientProcessID(conn net.Conn) (uint32, bool) {
 	fc, ok := conn.(interface{ Fd() uintptr })

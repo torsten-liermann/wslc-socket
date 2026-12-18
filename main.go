@@ -80,7 +80,7 @@ func listenPipe(path string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: sddl})
+	return winio.ListenPipe(path, &winio.PipeConfig{SecurityDescriptor: sddl, MessageMode: true})
 }
 
 func listenEndpoint(endpoint string) (net.Listener, string, error) {
