@@ -313,6 +313,23 @@ func TestNormalizeContainerSummary(t *testing.T) {
 			t.Errorf("Names = %v", got["Names"])
 		}
 	})
+	t.Run("parses wslc CLI port strings", func(t *testing.T) {
+		got := normalizeContainerSummary(map[string]any{
+			"Names": "web",
+			"Ports": "127.0.0.1:18091->80/tcp, [::1]:8443->443/tcp, 53/udp, 0.0.0.0:8000-8001->80-81/tcp",
+		})
+		ports := got["Ports"].([]map[string]any)
+		want := []map[string]any{
+			{"IP": "127.0.0.1", "PrivatePort": 80, "PublicPort": 18091, "Type": "tcp"},
+			{"IP": "::1", "PrivatePort": 443, "PublicPort": 8443, "Type": "tcp"},
+			{"PrivatePort": 53, "Type": "udp"},
+			{"IP": "0.0.0.0", "PrivatePort": 80, "PublicPort": 8000, "Type": "tcp"},
+			{"IP": "0.0.0.0", "PrivatePort": 81, "PublicPort": 8001, "Type": "tcp"},
+		}
+		if !reflect.DeepEqual(ports, want) {
+			t.Errorf("Ports\n got: %#v\nwant: %#v", ports, want)
+		}
+	})
 }
 
 func TestNormalizeVolumeObj(t *testing.T) {
