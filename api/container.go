@@ -658,7 +658,6 @@ func (s *Server) containerWait(c *gin.Context) {
 	for scanner.Scan() {
 		var evt struct {
 			Action   string `json:"Action"`
-			Time     int64  `json:"time"`
 			TimeNano int64  `json:"timeNano"`
 			Actor    struct {
 				ID         string            `json:"ID"`
@@ -671,7 +670,7 @@ func (s *Server) containerWait(c *gin.Context) {
 		if !matchesContainerEvent(evt.Actor.ID, evt.Actor.Attributes["name"], containerID, containerName) {
 			continue
 		}
-		if (evt.TimeNano > 0 && evt.TimeNano < sinceNano) || (evt.TimeNano == 0 && evt.Time > 0 && evt.Time < since.Unix()) {
+		if evt.TimeNano < sinceNano {
 			continue
 		}
 		switch evt.Action {
@@ -763,8 +762,6 @@ func (s *Server) containerLogs(c *gin.Context) {
 	cmd := s.WSL.CommandContext(c.Request.Context(), args...)
 	flusher, _ := c.Writer.(http.Flusher)
 	var mu sync.Mutex
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
 	if wantStdout {
 		cmd.Stdout = stdFrameWriter{mu: &mu, w: c.Writer, stream: 1, flusher: flusher}
 	}
@@ -978,22 +975,7 @@ func (s *Server) containerAttach(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	var connMu sync.Mutex
-	connClosed := false
-	defer func() {
-		connMu.Lock()
-		connClosed = true
-		_ = conn.Close()
-		connMu.Unlock()
-	}()
-	checkPipe := func() (bool, bool) {
-		connMu.Lock()
-		defer connMu.Unlock()
-		if connClosed {
-			return false, false
-		}
-		return namedPipeState(conn)
-	}
+	defer conn.Close()
 
 	// Containers are created without a TTY (create never passes --tty), so
 	// the Docker client demultiplexes the stream; raw bytes make it fail with
@@ -1016,8 +998,6 @@ func (s *Server) containerAttach(c *gin.Context) {
 		// instead, so a short-lived container loses no output (no stdin).
 		cmd = s.WSL.CommandContext(attachCtx, "container", "logs", "--follow", name)
 	}
-	cmd.Stdout = io.Discard
-	cmd.Stderr = io.Discard
 	if wantStdout {
 		cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
 	}
@@ -1028,8 +1008,8 @@ func (s *Server) containerAttach(c *gin.Context) {
 	// Feed stdin from our own goroutine instead of cmd.Stdin: exec.Cmd waits
 	// for its stdin copier, so a client that never closes its write side
 	// (such as `docker run --rm`) would hang after the process exits.
-	// Reading bufrw also detects client disconnect after hijack (where
-	// c.Request.Context() is detached) and cancels the wslc child.
+	// On connections without half-close (Windows byte-mode named pipes), EOF
+	// always indicates a broken client connection, so cancel the child.
 	var stdinPipe io.WriteCloser
 	if !waited && wantStdin {
 		if p, err := cmd.StdinPipe(); err == nil {
@@ -1040,6 +1020,7 @@ func (s *Server) containerAttach(c *gin.Context) {
 		slog.Debug("attach start failed", "container", name, "err", err)
 		return
 	}
+	_, halfClose := conn.(interface{ CloseWrite() error })
 	go func() {
 		dst := io.Discard
 		if stdinPipe != nil {
@@ -1049,35 +1030,8 @@ func (s *Server) containerAttach(c *gin.Context) {
 		if stdinPipe != nil {
 			_ = stdinPipe.Close()
 		}
-		if copyErr != nil {
+		if copyErr != nil || !halfClose {
 			cancelAttach()
-			return
-		}
-		isPipe, broken := checkPipe()
-		if !isPipe {
-			if stdinPipe == nil {
-				cancelAttach()
-			}
-			return
-		}
-		if broken {
-			cancelAttach()
-			return
-		}
-		// Message-mode named pipe half-closed via CloseWrite: keep attach
-		// alive until the container exits or the pipe actually breaks.
-		ticker := time.NewTicker(waitPollInterval)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-attachCtx.Done():
-				return
-			case <-ticker.C:
-				if _, broken := checkPipe(); broken {
-					cancelAttach()
-					return
-				}
-			}
 		}
 	}()
 	if err := cmd.Wait(); err != nil && attachCtx.Err() == nil {

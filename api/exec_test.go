@@ -227,40 +227,41 @@ func TestContainerAttachDoesNotHangOnOpenSocket(t *testing.T) {
 	}
 }
 
-func TestContainerAttachCancelsChildOnDisconnect(t *testing.T) {
+// Over TCP, `docker run` without -i half-closes its write side right after
+// attach; the server must keep streaming output until the container exits.
+func TestContainerAttachPreservesCloseWriteWithoutStdin(t *testing.T) {
 	s, _ := newTestServer(t, fakewslc.Fake{
 		Routes: map[string]fakewslc.Fake{
 			"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
-			"container attach":  {Stdout: "ready\n", Delay: 10 * time.Second, SkipStdin: true},
+			"container attach":  {Stdout: "hi\n", Stderr: "err\n", SkipStdin: true},
 		},
 	})
 
-	handlerDone := make(chan struct{})
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		defer close(handlerDone)
-		s.engine.ServeHTTP(w, r)
-	}))
+	srv := httptest.NewServer(s.engine)
 	defer srv.Close()
 
 	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
 	if err != nil {
 		t.Fatal(err)
 	}
+	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
-
-	buf := make([]byte, 256)
-	n, err := conn.Read(buf)
-	if err != nil || n == 0 {
-		t.Fatalf("read attach response: n=%d err=%v", n, err)
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	if err := conn.(*net.TCPConn).CloseWrite(); err != nil {
+		t.Fatalf("CloseWrite: %v", err)
 	}
-	// Disconnect abruptly (like Ctrl+C) while wslc is still running.
-	_ = conn.Close()
 
-	select {
-	case <-handlerDone:
-	case <-time.After(3 * time.Second):
-		t.Fatal("containerAttach did not kill wslc child after client disconnect")
+	all, err := io.ReadAll(conn)
+	if err != nil {
+		t.Fatalf("read after CloseWrite: %v", err)
+	}
+	_, body, ok := bytes.Cut(all, []byte("\r\n\r\n"))
+	if !ok {
+		t.Fatalf("no header terminator in %q", all)
+	}
+	o, e := readFrames(t, body)
+	if o != "hi\n" || e != "err\n" {
+		t.Errorf("stdout=%q stderr=%q, want hi\\n and err\\n", o, e)
 	}
 }
 

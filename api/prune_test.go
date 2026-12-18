@@ -17,26 +17,26 @@ func TestPruneEndpointsValidateAndForwardFilters(t *testing.T) {
 	}{
 		{
 			name: "networks", path: "/v1.57/networks/prune",
-			stdout:     "Deleted Networks:\ntc-net-1\ntc-net-2\n\n",
-			filters:    `{"label":["org.testcontainers.sessionId=abc"],"label!":{"keep=1":true},"until":{"24h":true}}`,
-			wantCall:   []string{"network", "prune", "--force", "--filter", "label=org.testcontainers.sessionId=abc", "--filter", "label!=keep=1", "--filter", "until=24h"},
-			field:      "NetworksDeleted", wantItems: []string{"tc-net-1", "tc-net-2"},
+			stdout:   "Deleted Networks:\ntc-net-1\ntc-net-2\n\n",
+			filters:  `{"label":["org.testcontainers.sessionId=abc"],"label!":{"keep=1":true},"until":{"24h":true}}`,
+			wantCall: []string{"network", "prune", "--force", "--filter", "label=org.testcontainers.sessionId=abc", "--filter", "label!=keep=1", "--filter", "until=24h"},
+			field:    "NetworksDeleted", wantItems: []string{"tc-net-1", "tc-net-2"},
 			badFilters: []string{`not-json`, `{"dangling":{"true":true}}`, `{"all":{"true":true}}`, `{"bogus":{"x":true}}`, `{"bogus":{}}`, `{"until":["1h","2h"]}`},
 		},
 		{
 			name: "volumes", path: "/v1.57/volumes/prune",
-			stdout:     "Gelöschte Volumes:\ntc-vol-1\n\nInsgesamt freigegebener Speicherplatz: 12,5MB\n",
-			filters:    `{"label":{"org.testcontainers.sessionId=abc":true},"label!":["keep=yes"],"all":{"1":true}}`,
-			wantCall:   []string{"volume", "prune", "--force", "--filter", "all=true", "--filter", "label=org.testcontainers.sessionId=abc", "--filter", "label!=keep=yes"},
-			field:      "VolumesDeleted", wantItems: []string{"tc-vol-1"}, wantSpace: 12_500_000,
+			stdout:   "Gelöschte Volumes:\ntc-vol-1\n\nInsgesamt freigegebener Speicherplatz: 12,5MB\n",
+			filters:  `{"label":{"org.testcontainers.sessionId=abc":true},"label!":["keep=yes"],"all":{"1":true}}`,
+			wantCall: []string{"volume", "prune", "--force", "--filter", "all=true", "--filter", "label=org.testcontainers.sessionId=abc", "--filter", "label!=keep=yes"},
+			field:    "VolumesDeleted", wantItems: []string{"tc-vol-1"}, wantSpace: 12_500_000,
 			badFilters: []string{`{"until":["24h"]}`, `{"dangling":["true"]}`, `{"unknown":["1"]}`, `{"all":["maybe"]}`, `{"all":["true","false"]}`},
 		},
 		{
 			name: "containers", path: "/v1.57/containers/prune",
-			stdout:     "Deleted Containers:\nc1\nc2\n\nTotal reclaimed space: 1.5MB\n",
-			filters:    `{"label":["app=test"],"label!":["keep=true"],"until":["10m"]}`,
-			wantCall:   []string{"container", "prune", "--force", "--filter", "label=app=test", "--filter", "label!=keep=true", "--filter", "until=10m"},
-			field:      "ContainersDeleted", wantItems: []string{"c1", "c2"}, wantSpace: 1_500_000,
+			stdout:   "Deleted Containers:\nc1\nc2\n\nTotal reclaimed space: 1.5MB\n",
+			filters:  `{"label":["app=test"],"label!":["keep=true"],"until":["10m"]}`,
+			wantCall: []string{"container", "prune", "--force", "--filter", "label=app=test", "--filter", "label!=keep=true", "--filter", "until=10m"},
+			field:    "ContainersDeleted", wantItems: []string{"c1", "c2"}, wantSpace: 1_500_000,
 			badFilters: []string{`{"dangling":["true"]}`, `{"bogus":["1"]}`},
 		},
 	}
@@ -69,11 +69,6 @@ func TestPruneEndpointsValidateAndForwardFilters(t *testing.T) {
 				}
 			}
 		})
-	}
-
-	s, _ := newTestServer(t, fakewslc.Fake{Stderr: `failed to parse value as time or duration: "bogus"`, ExitCode: 1})
-	if w := do(s, http.MethodPost, "/v1.57/networks/prune?filters="+url.QueryEscape(`{"until":["bogus"]}`), ""); w.Code != http.StatusBadRequest {
-		t.Errorf("wslc invalid-until = %d, want 400", w.Code)
 	}
 }
 

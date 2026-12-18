@@ -351,7 +351,7 @@ func (s *Server) systemPrune(c *gin.Context) {
 	outs := make([]string, 4)
 	for i, fn := range fns {
 		if outs[i], err = fn(args...); err != nil {
-			c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 			return
 		}
 	}

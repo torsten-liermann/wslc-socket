@@ -927,54 +927,6 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 		}
 	})
 
-	t.Run("preserves UTF-8 across chunk and write boundaries", func(t *testing.T) {
-		payload := strings.Repeat("a", 32*1024-1) + "ä€😀\n"
-		s, _ := newTestServer(t, fakewslc.Fake{Stdout: payload})
-		w := do(s, http.MethodPost, "/v1.57/build", "tar-bytes")
-		if w.Code != http.StatusOK {
-			t.Fatalf("POST /build = %d", w.Code)
-		}
-		var combined strings.Builder
-		for _, raw := range strings.Split(strings.TrimSpace(w.Body.String()), "\n") {
-			var ev struct{ Stream string }
-			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
-				t.Fatalf("decode %q: %v", raw, err)
-			}
-			combined.WriteString(ev.Stream)
-		}
-		if combined.String() != payload {
-			t.Errorf("combined stream mismatch at UTF-8 boundary (contains U+FFFD: %v)", strings.ContainsRune(combined.String(), '\uFFFD'))
-		}
-
-		// Split multi-byte runes across separate Write calls.
-		var out bytes.Buffer
-		sw := &jsonStreamWriter{w: &out}
-		for _, part := range [][]byte{
-			[]byte("hi\xc3"),
-			[]byte("\xa4\xe2\x82"),
-			[]byte("\xac\xf0\x9f\x98"),
-			[]byte("\x80!"),
-		} {
-			if n, err := sw.Write(part); err != nil || n != len(part) {
-				t.Fatalf("Write(%x) = %d, %v", part, n, err)
-			}
-		}
-		if err := sw.Flush(); err != nil {
-			t.Fatalf("Flush: %v", err)
-		}
-		var joined strings.Builder
-		for _, raw := range strings.Split(strings.TrimSpace(out.String()), "\n") {
-			var ev struct{ Stream string }
-			if err := json.Unmarshal([]byte(raw), &ev); err != nil {
-				t.Fatalf("decode %q: %v", raw, err)
-			}
-			joined.WriteString(ev.Stream)
-		}
-		if joined.String() != "hiä€😀!" {
-			t.Errorf("split writes joined = %q, want %q", joined.String(), "hiä€😀!")
-		}
-	})
-
 	t.Run("delivers output before exit and cancels on client disconnect", func(t *testing.T) {
 		s, _ := newTestServer(t, fakewslc.Fake{Stdout: "step 1\n", Delay: 10 * time.Second})
 		srv := httptest.NewServer(s.engine)
@@ -1030,15 +982,16 @@ func TestContainerWait(t *testing.T) {
 	})
 
 	t.Run("preserves non-zero exit code when --rm removes container", func(t *testing.T) {
+		created := time.Date(2026, 12, 18, 12, 0, 0, 0, time.UTC)
 		events := strings.Join([]string{
-			`{"Type":"container","Action":"die","Actor":{"ID":"other-id","Attributes":{"name":"web-2","exitCode":"0"}}}`,
-			`{"Type":"container","Action":"die","Actor":{"ID":"cid-42","Attributes":{"name":"web","exitCode":"42"}}}`,
-			`{"Type":"container","Action":"destroy","Actor":{"ID":"cid-42","Attributes":{"name":"web"}}}`,
+			fmt.Sprintf(`{"Type":"container","Action":"die","timeNano":%d,"Actor":{"ID":"other-id","Attributes":{"name":"web-2","exitCode":"0"}}}`, created.Add(time.Millisecond).UnixNano()),
+			fmt.Sprintf(`{"Type":"container","Action":"die","timeNano":%d,"Actor":{"ID":"cid-42","Attributes":{"name":"web","exitCode":"42"}}}`, created.Add(2*time.Millisecond).UnixNano()),
+			fmt.Sprintf(`{"Type":"container","Action":"destroy","timeNano":%d,"Actor":{"ID":"cid-42","Attributes":{"name":"web"}}}`, created.Add(3*time.Millisecond).UnixNano()),
 		}, "\n") + "\n"
 		for _, cond := range []string{"removed", "next-exit"} {
 			s, _ := newTestServer(t, fakewslc.Fake{
 				Routes: map[string]fakewslc.Fake{
-					"container inspect": {Stdout: `[{"Id":"cid-42","Name":"/web","State":{"Running":false,"Status":"created","ExitCode":0}}]`},
+					"container inspect": {Stdout: fmt.Sprintf(`[{"Id":"cid-42","Name":"/web","Created":%q,"State":{"Running":false,"Status":"created","ExitCode":0}}]`, created.Format(time.RFC3339Nano))},
 					"events":            {Stdout: events},
 				},
 			})

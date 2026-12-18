@@ -76,20 +76,11 @@ func (s *Server) imagesCreate(c *gin.Context) {
 		flusher.Flush()
 	}
 
-	writeEvent := func(payload gin.H) {
-		b, _ := json.Marshal(payload)
-		b = append(b, '\n')
-		_, _ = c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
-		}
-	}
-
 	reader := bufio.NewReader(stdoutPipe)
 	for {
 		line, readErr := reader.ReadString('\n')
 		if trimmed := strings.TrimSpace(line); trimmed != "" {
-			writeEvent(gin.H{"status": trimmed, "id": ref})
+			writeJSONEvent(c.Writer, flusher, gin.H{"status": trimmed, "id": ref})
 		}
 		if readErr != nil {
 			break
@@ -101,7 +92,7 @@ func (s *Server) imagesCreate(c *gin.Context) {
 		if msg == "" {
 			msg = err.Error()
 		}
-		writeEvent(gin.H{
+		writeJSONEvent(c.Writer, flusher, gin.H{
 			"errorDetail": gin.H{"message": msg},
 			"error":       msg,
 			"id":          ref,
@@ -110,7 +101,7 @@ func (s *Server) imagesCreate(c *gin.Context) {
 	}
 	// Emit a standard Docker completion status so clients such as docker-java
 	// recognize a finished pull regardless of wslc's output text or locale.
-	writeEvent(gin.H{"status": "Download complete", "id": ref})
+	writeJSONEvent(c.Writer, flusher, gin.H{"status": "Download complete", "id": ref})
 }
 
 func (s *Server) imageInspect(c *gin.Context) {

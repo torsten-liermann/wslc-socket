@@ -28,7 +28,7 @@ func (s *Server) runPrune(c *gin.Context, allowed []string, fn func(...string) (
 	}
 	out, err := fn(append([]string{"--force"}, filters...)...)
 	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return "", false
 	}
 	return out, true
@@ -73,16 +73,6 @@ func buildPruneFilterArgs(parsed map[string][]string, allowed ...string) ([]stri
 		}
 	}
 	return args, nil
-}
-
-func pruneErrorStatus(err error) int {
-	msg := strings.ToLower(err.Error())
-	for _, tok := range []string{"invalid filter", "failed to parse value as time or duration", "more than one until filter", "e_invalidarg"} {
-		if strings.Contains(msg, tok) {
-			return http.StatusBadRequest
-		}
-	}
-	return http.StatusInternalServerError
 }
 
 func parsePrunedItems(out string) []string {

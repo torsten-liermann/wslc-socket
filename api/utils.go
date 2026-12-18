@@ -36,6 +36,15 @@ func writeDefaultHeader(w func(string, string)) {
 	}
 }
 
+func writeJSONEvent(w io.Writer, flusher http.Flusher, payload gin.H) {
+	b, _ := json.Marshal(payload)
+	b = append(b, '\n')
+	_, _ = w.Write(b)
+	if flusher != nil {
+		flusher.Flush()
+	}
+}
+
 // dockerStdioFrame wraps payload with the Docker stream multiplex header:
 //
 //	[1B stream type][3B zero][4B big-endian length][payload]
