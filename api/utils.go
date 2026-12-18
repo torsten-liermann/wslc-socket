@@ -19,6 +19,7 @@ import (
 var apiHeader = map[string]string{
 	"Api-Version":         API_VERSION,
 	"Build-Version":       BUILD_VERSION,
+	"Builder-Version":     BUILD_VERSION,
 	"Cache-Control":       CACHE_CONTROL,
 	"Docker-Experimental": DOCKER_EXPERIMENTAL,
 	"Pragma":              PRAGMA,

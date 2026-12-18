@@ -1,10 +1,13 @@
 package api
 
 import (
+	"bufio"
 	"encoding/json"
+	"io"
 	"net/http"
+	"os"
 	"sort"
-	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 )
@@ -76,28 +79,101 @@ func (s *Server) build(c *gin.Context) {
 		}
 	}
 
-	out, err := s.WSL.ImageBuildStdin(c.Request.Body, opts...)
+	// Spool the build context tar to a real file handle: wslc reading stdin
+	// from a pipe fails with unexpected EOF on larger archives on Windows.
+	spool, err := os.CreateTemp("", "wslc-build-*.tar")
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	defer func() {
+		spool.Close()
+		os.Remove(spool.Name())
+	}()
+	if _, err := io.Copy(spool, c.Request.Body); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "read build context: " + err.Error()})
+		return
+	}
+	if _, err := spool.Seek(0, io.SeekStart); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+
+	args := append([]string{"image", "build", "--progress", "plain"}, opts...)
+	args = append(args, "-")
+	cmd := s.WSL.Command(args...)
+	cmd.Stdin = spool
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
 	flusher, _ := c.Writer.(http.Flusher)
-	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
-		if line == "" {
-			continue
-		}
-		b, _ := json.Marshal(gin.H{"stream": line + "\n"})
-		b = append(b, '\n')
-		c.Writer.Write(b)
+	if flusher != nil {
+		flusher.Flush()
 	}
-	if err != nil {
-		b, _ := json.Marshal(gin.H{
+
+	var mu sync.Mutex
+	writeEvent := func(payload gin.H) {
+		b, _ := json.Marshal(payload)
+		b = append(b, '\n')
+		mu.Lock()
+		_, _ = c.Writer.Write(b)
+		if flusher != nil {
+			flusher.Flush()
+		}
+		mu.Unlock()
+	}
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.Request.Context().Done():
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-done:
+		}
+	}()
+
+	var wg sync.WaitGroup
+	streamLines := func(r io.Reader) {
+		defer wg.Done()
+		scanner := bufio.NewScanner(r)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := scanner.Text()
+			if line == "" {
+				continue
+			}
+			writeEvent(gin.H{"stream": line + "\n"})
+		}
+	}
+	wg.Add(2)
+	go streamLines(stdoutPipe)
+	go streamLines(stderrPipe)
+	wg.Wait()
+
+	if err := cmd.Wait(); err != nil {
+		writeEvent(gin.H{
 			"errorDetail": gin.H{"message": err.Error()},
 			"error":       err.Error(),
 		})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-	}
-	if flusher != nil {
-		flusher.Flush()
 	}
 }
 

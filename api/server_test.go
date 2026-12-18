@@ -850,7 +850,10 @@ func TestInspectAllEntities(t *testing.T) {
 }
 
 func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
-	s, rec := newTestServer(t, fakewslc.Fake{Stdout: "Step 1/1 : FROM alpine\nSuccessfully built\n"})
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Stdout: "Successfully built\n",
+		Stderr: "[1/1] FROM alpine\n",
+	})
 	q := "?t=dev-web:latest&dockerfile=Dockerfile.dev&target=prod&nocache=1&pull=1&buildargs=" +
 		url.QueryEscape(`{"ENV":"prod"}`) + "&labels=" + url.QueryEscape(`{"app":"web"}`)
 	w := do(s, http.MethodPost, "/v1.57/build"+q, "tar-bytes")
@@ -859,6 +862,7 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 	}
 	want := []string{
 		"image", "build",
+		"--progress", "plain",
 		"--tag", "dev-web:latest",
 		"--file", "Dockerfile.dev",
 		"--target", "prod",
@@ -871,8 +875,14 @@ func TestBuildStreamsOutputAndPassesFlags(t *testing.T) {
 	if calls := rec.Calls(); len(calls) != 1 || !slices.Equal(calls[0], want) {
 		t.Errorf("wslc calls = %q, want %q", calls, want)
 	}
+	if got := string(rec.LastStdin()); got != "tar-bytes" {
+		t.Errorf("stdin = %q, want tar-bytes", got)
+	}
 	if !strings.Contains(w.Body.String(), `"stream":"Successfully built\n"`) {
-		t.Errorf("body = %s, want stream output", w.Body.String())
+		t.Errorf("body = %s, want stdout stream output", w.Body.String())
+	}
+	if !strings.Contains(w.Body.String(), `"stream":"[1/1] FROM alpine\n"`) {
+		t.Errorf("body = %s, want stderr BuildKit progress output", w.Body.String())
 	}
 }
 
