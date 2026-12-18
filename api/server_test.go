@@ -746,6 +746,66 @@ func TestImageRoutesWithSlashes(t *testing.T) {
 	})
 }
 
+func TestImagesCreateDigestAndTag(t *testing.T) {
+	const digest = "sha256:15306c4d74667b1bc983f3683fd35331b2eceb1325c860df6905b568b3a0ebbb"
+	cases := []struct {
+		name  string
+		query string
+		want  string
+	}{
+		{
+			name:  "tagged image",
+			query: "?fromImage=nginx&tag=alpine",
+			want:  "nginx:alpine",
+		},
+		{
+			name:  "digest in tag query parameter",
+			query: "?fromImage=nginx&tag=" + url.QueryEscape(digest),
+			want:  "nginx@" + digest,
+		},
+		{
+			name:  "registry with port and digest in tag",
+			query: "?fromImage=" + url.QueryEscape("registry.example.com:5000/org/app") + "&tag=" + url.QueryEscape(digest),
+			want:  "registry.example.com:5000/org/app@" + digest,
+		},
+		{
+			name:  "digest already in fromImage",
+			query: "?fromImage=" + url.QueryEscape("nginx@"+digest),
+			want:  "nginx@" + digest,
+		},
+		{
+			name:  "digest in both fromImage and tag not duplicated",
+			query: "?fromImage=" + url.QueryEscape("nginx@"+digest) + "&tag=" + url.QueryEscape(digest),
+			want:  "nginx@" + digest,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			s, rec := newTestServer(t, fakewslc.Fake{Stdout: "Status: Downloaded newer image\n"})
+			w := do(s, http.MethodPost, "/v1.57/images/create"+tc.query, "")
+			if w.Code != http.StatusOK {
+				t.Fatalf("POST /images/create = %d: %s", w.Code, w.Body)
+			}
+			wantArgs := []string{"image", "pull", tc.want}
+			if got := rec.Last(); !slices.Equal(got, wantArgs) {
+				t.Errorf("wslc args = %q, want %q", got, wantArgs)
+			}
+		})
+	}
+
+	t.Run("pull error includes errorDetail", func(t *testing.T) {
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "manifest unknown", ExitCode: 1})
+		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		if !strings.Contains(w.Body.String(), `"errorDetail"`) || !strings.Contains(w.Body.String(), "manifest unknown") {
+			t.Errorf("body = %s, want errorDetail with manifest unknown", w.Body.String())
+		}
+	})
+}
+
 func TestInspectAllEntities(t *testing.T) {
 	t.Run("container with size", func(t *testing.T) {
 		s, rec := newTestServer(t, fakewslc.Fake{Stdout: `[{"Id":"c1","Name":"/web"}]`})

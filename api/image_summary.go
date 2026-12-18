@@ -130,11 +130,8 @@ func imageSummary(row map[string]any, tags []string, insp map[string]any) gin.H 
 // rowTag is "repo:tag" for a list row, or "" for an untagged image.
 func rowTag(row map[string]any) string {
 	repo, tag := str(row["Repository"]), str(row["Tag"])
-	if repo == "" || repo == "<none>" {
+	if repo == "" || repo == "<none>" || tag == "" || tag == "<none>" {
 		return ""
-	}
-	if tag == "" || tag == "<none>" {
-		return repo
 	}
 	return repo + ":" + tag
 }

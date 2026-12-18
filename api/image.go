@@ -34,17 +34,26 @@ func (s *Server) imagesList(c *gin.Context) {
 	c.JSON(http.StatusOK, result)
 }
 
+// formatImageRef combines the Docker /images/create fromImage and tag query
+// parameters into the reference expected by `wslc image pull`. Docker clients
+// pass image digests (such as "sha256:...") in the tag parameter, which must be
+// joined with "@" instead of ":".
+func formatImageRef(image, tag string) string {
+	if tag == "" || strings.Contains(image, "@") {
+		return image
+	}
+	if strings.Contains(tag, ":") {
+		return image + "@" + tag
+	}
+	return image + ":" + tag
+}
+
 func (s *Server) imagesCreate(c *gin.Context) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	image := c.Query("fromImage")
-	tag := c.Query("tag")
-	ref := image
-	if tag != "" {
-		ref = image + ":" + tag
-	}
+	ref := formatImageRef(c.Query("fromImage"), c.Query("tag"))
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
 	flusher, _ := c.Writer.(http.Flusher)
@@ -67,7 +76,11 @@ func (s *Server) imagesCreate(c *gin.Context) {
 		}
 	}
 	if err != nil {
-		b, _ := json.Marshal(gin.H{"error": err.Error(), "id": ref})
+		b, _ := json.Marshal(gin.H{
+			"errorDetail": gin.H{"message": err.Error()},
+			"error":       err.Error(),
+			"id":          ref,
+		})
 		b = append(b, '\n')
 		c.Writer.Write(b)
 		if flusher != nil {
