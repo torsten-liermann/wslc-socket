@@ -36,16 +36,23 @@ func writeHijackHeader(c *gin.Context, w *bufio.ReadWriter, contentType string) 
 // stdFrameWriter wraps every write in Docker's multiplexed stream header so
 // clients can tell stdout from stderr (stdcopy.StdCopy on their side).
 type stdFrameWriter struct {
-	mu     *sync.Mutex
-	w      io.Writer
-	stream byte
+	mu      *sync.Mutex
+	w       io.Writer
+	stream  byte
+	flusher http.Flusher
 }
 
 func (f stdFrameWriter) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if _, err := f.w.Write(dockerStdioFrame(f.stream, p)); err != nil {
 		return 0, err
+	}
+	if f.flusher != nil {
+		f.flusher.Flush()
 	}
 	return len(p), nil
 }
@@ -159,10 +166,10 @@ func (s *Server) runExec(execID string, cfg storage.ExecConfig, in io.Reader, ou
 		}
 	} else {
 		if cfg.AttachStdout {
-			stdout = stdFrameWriter{&mu, out, 1}
+			stdout = stdFrameWriter{mu: &mu, w: out, stream: 1}
 		}
 		if cfg.AttachStderr {
-			stderr = stdFrameWriter{&mu, out, 2}
+			stderr = stdFrameWriter{mu: &mu, w: out, stream: 2}
 		}
 	}
 	cmd.Stdout, cmd.Stderr = stdout, stderr

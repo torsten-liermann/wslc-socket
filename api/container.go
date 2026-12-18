@@ -648,53 +648,93 @@ func (s *Server) containerRename(c *gin.Context) {
 	c.JSON(http.StatusNotImplemented, gin.H{"message": ERROR_RENAME_UNSUPPORTED})
 }
 
+func isTruthy(v string) bool {
+	return v == "1" || strings.EqualFold(v, "true")
+}
+
+func streamSelection(c *gin.Context) (wantStdout, wantStderr bool) {
+	so, hasStdout := c.GetQuery("stdout")
+	se, hasStderr := c.GetQuery("stderr")
+	if !hasStdout && !hasStderr {
+		return true, true
+	}
+	return isTruthy(so), isTruthy(se)
+}
+
 func (s *Server) containerLogs(c *gin.Context) {
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
+	wantStdout, wantStderr := streamSelection(c)
+	if !wantStdout && !wantStderr {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "You must choose at least one stream"})
+		return
+	}
 	name := s.lookupContainerName(c.Param("id"))
-	opts := []string{}
-	if c.Query("follow") == "1" || c.Query("follow") == "true" {
-		opts = append(opts, "--follow")
+	args := []string{"container", "logs"}
+	if isTruthy(c.Query("follow")) {
+		args = append(args, "--follow")
 	}
 	if t := c.Query("since"); t != "" {
-		opts = append(opts, "--since", t)
+		args = append(args, "--since", t)
 	}
 	if t := c.Query("until"); t != "" {
-		opts = append(opts, "--until", t)
+		args = append(args, "--until", t)
 	}
 	if t := c.Query("tail"); t != "" && t != "all" {
-		opts = append(opts, "--tail", t)
+		args = append(args, "--tail", t)
 	}
-	if c.Query("timestamps") == "1" || c.Query("timestamps") == "true" {
-		opts = append(opts, "--timestamps")
+	if isTruthy(c.Query("timestamps")) {
+		args = append(args, "--timestamps")
 	}
-	out, err := s.WSL.ContainerLogs(name, opts...)
+	if isTruthy(c.Query("details")) {
+		args = append(args, "--details")
+	}
+	args = append(args, name)
 
-	// Docker clients expect multiplexed frames when the daemon sets
-	// Content-Type: application/vnd.docker.raw-stream.
-	c.Header("Content-Type", "application/vnd.docker.raw-stream")
-	c.Status(http.StatusOK)
-
+	cmd := s.WSL.Command(args...)
 	flusher, _ := c.Writer.(http.Flusher)
-	streamType := byte(1) // stdout
-	for _, line := range strings.SplitAfter(out, "\n") {
-		if line == "" {
-			continue
-		}
-		frame := dockerStdioFrame(streamType, []byte(line))
-		c.Writer.Write(frame)
-		if flusher != nil {
-			flusher.Flush()
-		}
+	var mu sync.Mutex
+	cmd.Stdout = io.Discard
+	cmd.Stderr = io.Discard
+	if wantStdout {
+		cmd.Stdout = stdFrameWriter{mu: &mu, w: c.Writer, stream: 1, flusher: flusher}
 	}
-	if err != nil {
-		frame := dockerStdioFrame(2, []byte(err.Error()+"\n"))
-		c.Writer.Write(frame)
-		if flusher != nil {
-			flusher.Flush()
+	if wantStderr {
+		cmd.Stderr = stdFrameWriter{mu: &mu, w: c.Writer, stream: 2, flusher: flusher}
+	}
+
+	// Hold mu across cmd.Start and header flush so early output from the child
+	// process cannot race ahead of setting Content-Type and HTTP 200.
+	mu.Lock()
+	if err := cmd.Start(); err != nil {
+		mu.Unlock()
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	c.Header("Content-Type", multiplexedStream)
+	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
+	if flusher != nil {
+		flusher.Flush()
+	}
+	mu.Unlock()
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.Request.Context().Done():
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-done:
 		}
+	}()
+
+	if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
+		slog.Debug("logs ended", "container", name, "err", err)
 	}
 }
 
@@ -900,8 +940,8 @@ func (s *Server) containerAttach(c *gin.Context) {
 		cmd = s.WSL.Command("container", "logs", "--follow", name)
 	}
 	cmd.Stdin = bufrw
-	cmd.Stdout = stdFrameWriter{&mu, conn, 1}
-	cmd.Stderr = stdFrameWriter{&mu, conn, 2}
+	cmd.Stdout = stdFrameWriter{mu: &mu, w: conn, stream: 1}
+	cmd.Stderr = stdFrameWriter{mu: &mu, w: conn, stream: 2}
 	if err := cmd.Run(); err != nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
