@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/common"
@@ -48,44 +49,122 @@ func formatImageRef(image, tag string) string {
 	return image + ":" + tag
 }
 
+func isPullSummaryStatus(line string) bool {
+	return strings.Contains(line, "Downloaded newer image") ||
+		strings.Contains(line, "Image is up to date") ||
+		strings.Contains(line, "Download complete")
+}
+
 func (s *Server) imagesCreate(c *gin.Context) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
 	ref := formatImageRef(c.Query("fromImage"), c.Query("tag"))
+	cmd := s.WSL.Command("image", "pull", ref)
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
+	c.Writer.WriteHeaderNow()
 	flusher, _ := c.Writer.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
 
-	out, err := s.WSL.ImagePull(ref)
-	// Stream a Docker-shaped progress line per wslc output line.
-	scanner := bufio.NewScanner(strings.NewReader(out))
-	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	for scanner.Scan() {
-		line := scanner.Text()
-		evt := gin.H{
-			"status": line,
-			"id":     ref,
-		}
-		b, _ := json.Marshal(evt)
+	var mu sync.Mutex
+	var sawSummary bool
+	var lastEmittedSummary bool
+	writeEvent := func(payload gin.H) {
+		b, _ := json.Marshal(payload)
 		b = append(b, '\n')
-		c.Writer.Write(b)
+		mu.Lock()
+		_, _ = c.Writer.Write(b)
 		if flusher != nil {
 			flusher.Flush()
 		}
+		mu.Unlock()
 	}
-	if err != nil {
-		b, _ := json.Marshal(gin.H{
-			"errorDetail": gin.H{"message": err.Error()},
-			"error":       err.Error(),
+
+	done := make(chan struct{})
+	defer close(done)
+	go func() {
+		select {
+		case <-c.Request.Context().Done():
+			if cmd.Process != nil {
+				_ = cmd.Process.Kill()
+			}
+		case <-done:
+		}
+	}()
+
+	var errBuf strings.Builder
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		for scanner.Scan() {
+			line := strings.TrimSpace(scanner.Text())
+			if line == "" {
+				continue
+			}
+			// wslc image pull prints a final line with only the canonical image
+			// reference after "Status: Downloaded newer image ..." / "Status: Image is up to date ...".
+			// Clients like docker-java inspect the last item's status to verify pull success,
+			// so skip that trailing bare reference line.
+			if sawSummary && !strings.Contains(line, " ") {
+				continue
+			}
+			isSummary := isPullSummaryStatus(line)
+			if isSummary {
+				sawSummary = true
+			}
+			lastEmittedSummary = isSummary
+			writeEvent(gin.H{
+				"status": line,
+				"id":     ref,
+			})
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		b, _ := io.ReadAll(stderrPipe)
+		errBuf.Write(b)
+	}()
+	wg.Wait()
+
+	if err := cmd.Wait(); err != nil {
+		msg := strings.TrimSpace(errBuf.String())
+		if msg == "" {
+			msg = err.Error()
+		}
+		writeEvent(gin.H{
+			"errorDetail": gin.H{"message": msg},
+			"error":       msg,
 			"id":          ref,
 		})
-		b = append(b, '\n')
-		c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
-		}
+		return
+	}
+	if !lastEmittedSummary {
+		writeEvent(gin.H{
+			"status": "Status: Downloaded newer image for " + ref,
+			"id":     ref,
+		})
 	}
 }
 

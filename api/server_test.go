@@ -804,6 +804,23 @@ func TestImagesCreateDigestAndTag(t *testing.T) {
 			t.Errorf("body = %s, want errorDetail with manifest unknown", w.Body.String())
 		}
 	})
+
+	t.Run("trailing bare image ref after Status line is skipped", func(t *testing.T) {
+		stdout := "Digest: " + digest + "\nStatus: Downloaded newer image for nginx@" + digest + "\ndocker.io/library/nginx@" + digest + "\n"
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: stdout})
+		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status = %d", w.Code)
+		}
+		lines := strings.Split(strings.TrimSpace(w.Body.String()), "\n")
+		var last map[string]any
+		if err := json.Unmarshal([]byte(lines[len(lines)-1]), &last); err != nil {
+			t.Fatalf("decode last line %q: %v", lines[len(lines)-1], err)
+		}
+		if got, _ := last["status"].(string); !strings.Contains(got, "Downloaded newer image") {
+			t.Errorf("last status = %q, want Status: Downloaded newer image ...", got)
+		}
+	})
 }
 
 func TestInspectAllEntities(t *testing.T) {
