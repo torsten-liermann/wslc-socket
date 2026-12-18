@@ -86,6 +86,8 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 
 func (s *Server) createApiRouter(major int, minor int) {
 	r := s.engine.Group(fmt.Sprintf("/v%d.%d", major, minor))
+	r.GET("/_ping", s.ping)
+	r.HEAD("/_ping", s.ping)
 	r.GET("/version", s.version)
 	r.GET("/info", s.info)
 	r.GET("/events", s.events)

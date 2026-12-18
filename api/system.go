@@ -17,7 +17,7 @@ import (
 
 func (s *Server) ping(c *gin.Context) {
 	if c.Request.Method == "GET" {
-		c.String(http.StatusOK, "%s", "")
+		c.String(http.StatusOK, "OK")
 	} else if c.Request.Method != "HEAD" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 	}

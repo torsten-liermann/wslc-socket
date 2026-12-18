@@ -56,19 +56,42 @@ func decode[T any](t *testing.T, w *httptest.ResponseRecorder) T {
 func TestPing(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 
-	w := do(s, http.MethodGet, "/_ping", "")
-	if w.Code != http.StatusOK {
-		t.Fatalf("GET /_ping = %d", w.Code)
+	paths := []string{"/_ping"}
+	for minor := MIN_API_MINOR_VERSION; minor <= CURRENT_API_MINOR_VERSION; minor++ {
+		paths = append(paths, "/v1."+itoa(minor)+"/_ping")
 	}
-	for k, v := range apiHeader {
-		if got := w.Header().Get(k); got != v {
-			t.Errorf("header %s = %q, want %q", k, got, v)
+	for _, path := range paths {
+		w := do(s, http.MethodGet, path, "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("GET %s = %d", path, w.Code)
+		}
+		if w.Body.String() != "OK" {
+			t.Errorf("GET %s body = %q, want %q", path, w.Body.String(), "OK")
+		}
+		for k, v := range apiHeader {
+			if got := w.Header().Get(k); got != v {
+				t.Errorf("%s header %s = %q, want %q", path, k, got, v)
+			}
+		}
+
+		hw := do(s, http.MethodHead, path, "")
+		if hw.Code != http.StatusOK {
+			t.Errorf("HEAD %s = %d", path, hw.Code)
+		}
+		if hw.Body.Len() != 0 {
+			t.Errorf("HEAD %s body = %q, want empty", path, hw.Body.String())
 		}
 	}
 
-	if w := do(s, http.MethodHead, "/_ping", ""); w.Code != http.StatusOK {
-		t.Errorf("HEAD /_ping = %d", w.Code)
+	for _, path := range []string{
+		"/v1." + itoa(MIN_API_MINOR_VERSION-1) + "/_ping",
+		"/v1." + itoa(CURRENT_API_MINOR_VERSION+1) + "/_ping",
+	} {
+		if w := do(s, http.MethodGet, path, ""); w.Code != http.StatusNotFound {
+			t.Errorf("GET %s = %d, want 404", path, w.Code)
+		}
 	}
+
 	if calls := rec.Calls(); len(calls) != 0 {
 		t.Errorf("ping should not call wslc, got %q", calls)
 	}
