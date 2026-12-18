@@ -131,7 +131,7 @@ func TestVersion(t *testing.T) {
 	for k, want := range map[string]any{
 		"Version":       "3.0.5.0",
 		"ApiVersion":    API_VERSION,
-		"MinAPIVersion": "1.54",
+		"MinAPIVersion": "1.44",
 		"GitCommit":     nil,
 		"BuildTime":     "2026-12-04T03:00:00Z",
 		"Os":            "linux",

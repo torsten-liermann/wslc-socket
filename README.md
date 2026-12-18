@@ -102,7 +102,7 @@ Logs go to Event Viewer, under Windows Logs > Application with source `wslc-sock
 
 ## API coverage
 
-API versions `v1.54` through `v1.57` are routed, plus the unversioned `/_ping`. Implemented groups:
+API versions `v1.44` through `v1.57` are routed, plus versioned and unversioned `/_ping`. Implemented groups:
 
 - `/containers` (create, start, stop, restart, kill, pause, wait, rename, logs, stats, top, exec, attach, archive, prune and friends)
 - `/images` (list, pull, inspect, history, tag, push, remove, search, load, save, prune)
