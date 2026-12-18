@@ -110,11 +110,7 @@ func (s *Server) streamImageOp(c *gin.Context, verb, ref, doneStatus string) {
 			msg = err.Error()
 		}
 		if !started {
-			status := wslcErrorStatus(msg)
-			if status == http.StatusInternalServerError && isImageNotFoundMsg(msg) {
-				status = http.StatusNotFound
-			}
-			c.JSON(status, gin.H{"message": msg})
+			c.JSON(wslcErrorStatus(msg), gin.H{"message": msg})
 			return
 		}
 		// Include an empty status alongside errorDetail so clients such as
@@ -131,11 +127,6 @@ func (s *Server) streamImageOp(c *gin.Context, verb, ref, doneStatus string) {
 	if doneStatus != "" {
 		writeJSONEvent(c.Writer, flusher, gin.H{"status": doneStatus, "id": ref})
 	}
-}
-
-func isImageNotFoundMsg(msg string) bool {
-	lower := strings.ToLower(msg)
-	return strings.Contains(lower, "not found") || strings.Contains(lower, "manifest unknown")
 }
 
 func (s *Server) imageInspect(c *gin.Context) {
@@ -350,7 +341,7 @@ func (s *Server) saveImages(c *gin.Context, names ...string) {
 	}
 	defer os.Remove(tmp.Name())
 	tmp.Close()
-	if _, err := s.WSL.ImageSaveAll(tmp.Name(), names...); err != nil {
+	if _, err := s.WSL.ImageSave(tmp.Name(), names...); err != nil {
 		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}

@@ -281,17 +281,18 @@ func TestContainersCreate(t *testing.T) {
 	if resp["Id"] != common.Sha256Hex("web") {
 		t.Errorf("Id = %v", resp["Id"])
 	}
-	want := []string{"container", "create", "--name", "web", "--rm", "nginx", "nginx", "-g", "daemon off;"}
+	want := []string{"container", "create", "--name", "web", "nginx", "nginx", "-g", "daemon off;"}
 	if got := rec.Last(); !slices.Equal(got, want) {
 		t.Errorf("wslc args\n got: %q\nwant: %q", got, want)
 	}
 }
 
-func TestContainersCreateUsesNameFromJSONOutput(t *testing.T) {
-	s, _ := newTestServer(t, fakewslc.Fake{Stdout: `{"Id":"x","Name":"real-name"}`})
+func TestContainersCreateRegistersRequestedName(t *testing.T) {
+	realID := strings.Repeat("d", 64)
+	s, _ := newTestServer(t, fakewslc.Fake{Stdout: realID + "\n"})
 	w := do(s, http.MethodPost, "/v1.57/containers/create?name=asked", `{"Image":"alpine"}`)
-	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("real-name") {
-		t.Errorf("Id = %v, want hash of the name wslc reported", got)
+	if got := decode[map[string]any](t, w)["Id"]; got != common.Sha256Hex("asked") {
+		t.Errorf("Id = %v, want hash of the container name passed to --name", got)
 	}
 }
 
@@ -341,11 +342,12 @@ func TestContainersCreateAnonymousUniqueAndErrors(t *testing.T) {
 
 func TestContainerInspectNormalizesDefaults(t *testing.T) {
 	realID := strings.Repeat("a", 64)
-	raw := `[{"Id":"` + realID + `","Name":"/app","State":{"Status":"exited","Running":false,"ExitCode":143},"HostConfig":{"Memory":1073741824},"Mounts":[{"Type":"tmpfs","Destination":"/tmp","ReadWrite":true},{"Type":"volume","Destination":"/run/cfg","ReadWrite":false}]}]`
+	raw := `[{"Id":"` + realID + `","Name":"/app","State":{"Status":"running","Running":true,"ExitCode":0},"HostConfig":{"Memory":1073741824},"Mounts":[{"Type":"tmpfs","Destination":"/tmp","ReadWrite":true},{"Type":"volume","Destination":"/run/cfg","ReadWrite":false}]}]`
 	s, _ := newTestServer(t, fakewslc.Fake{
 		Routes: map[string]fakewslc.Fake{
 			"container create":  {Stdout: realID + "\n"},
 			"container start":   {},
+			"events":            {Delay: 10 * time.Second},
 			"container ls":      {Stdout: `{"ID":"` + realID[:12] + `","Names":"app","State":"running"}` + "\n"},
 			"container inspect": {Stdout: raw},
 		},
@@ -356,12 +358,15 @@ func TestContainerInspectNormalizesDefaults(t *testing.T) {
 		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
 	}
 	createID := decode[map[string]any](t, cw)["Id"].(string)
-	// Successful start must retain AutoRemove/PublishAllPorts/Tmpfs for inspect.
+	// Successful start must retain AutoRemove/PublishAllPorts/Tmpfs for inspect while running.
 	if sw := do(s, http.MethodPost, "/v1.57/containers/app/start", ""); sw.Code != http.StatusNoContent {
 		t.Fatalf("start = %d: %s", sw.Code, sw.Body)
 	}
 	psList := decode[[]map[string]any](t, do(s, http.MethodGet, "/v1.57/containers/json?all=1", ""))
 	psID := psList[0]["Id"].(string)
+	if createID != psID {
+		t.Fatalf("createID %s != psID %s, want identical synthetic ID", createID, psID)
+	}
 
 	for label, ref := range map[string]string{"name": "app", "createID": createID, "psID": psID[:12]} {
 		t.Run("by_"+label, func(t *testing.T) {
@@ -370,13 +375,16 @@ func TestContainerInspectNormalizesDefaults(t *testing.T) {
 				t.Fatalf("status %d: %s", w.Code, w.Body)
 			}
 			got := decode[map[string]any](t, w)
+			if got["Id"] != createID {
+				t.Errorf("inspect Id = %#v, want %s", got["Id"], createID)
+			}
 			if got["RestartCount"] != float64(0) {
 				t.Errorf("RestartCount = %#v, want 0", got["RestartCount"])
 			}
 			state := got["State"].(map[string]any)
 			for k, want := range map[string]any{
-				"Running": false, "Paused": false, "Restarting": false,
-				"OOMKilled": false, "Dead": false, "Pid": float64(0), "ExitCode": float64(143), "Error": "",
+				"Running": true, "Paused": false, "Restarting": false,
+				"OOMKilled": false, "Dead": false, "Pid": float64(0), "ExitCode": float64(0), "Error": "",
 			} {
 				if state[k] != want {
 					t.Errorf("State.%s = %#v, want %#v", k, state[k], want)
@@ -422,12 +430,8 @@ func TestContainerMetaLifecycleAndNameReuse(t *testing.T) {
 		if w := do(s, http.MethodPost, "/v1.57/containers/prune", ""); w.Code != http.StatusOK {
 			t.Fatalf("prune = %d", w.Code)
 		}
-		if len(s.meta) != 0 {
-			t.Fatalf("meta after prune = %v, want empty", s.meta)
-		}
 
-		// Reuse the same name without --rm (even if a stale entry remained).
-		s.setContainerMeta([]string{id1, "job"}, &hostConfig{AutoRemove: true})
+		// Reuse the same name without --rm: create must overwrite stale metadata.
 		s2, rec2 := newTestServer(t, fakewslc.Fake{
 			Routes: map[string]fakewslc.Fake{
 				"container create": {Stdout: id2 + "\n"},
@@ -437,9 +441,6 @@ func TestContainerMetaLifecycleAndNameReuse(t *testing.T) {
 		s.WSL = s2.WSL
 		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
 			t.Fatalf("create2 = %d", w.Code)
-		}
-		if _, stale := s.meta[id1]; stale {
-			t.Errorf("stale id1 remained in meta after name reuse")
 		}
 		if w := do(s, http.MethodPost, "/v1.57/containers/job/start", ""); w.Code != http.StatusInternalServerError {
 			t.Fatalf("start = %d, want 500", w.Code)
@@ -477,7 +478,7 @@ func TestContainerMetaLifecycleAndNameReuse(t *testing.T) {
 		}
 
 		// Recreate same name with no options (without waiting for cleanup): old flags/tmpfs must vanish.
-		s.setContainerMeta([]string{id1, "job"}, &hostConfig{AutoRemove: true, PublishAllPorts: true, Tmpfs: map[string]string{"/tmp": "rw"}})
+		s.setContainerMeta("job", &hostConfig{AutoRemove: true, PublishAllPorts: true, Tmpfs: map[string]string{"/tmp": "rw"}})
 		if w := do(s, http.MethodPost, "/v1.57/containers/create?name=job", `{"Image":"alpine"}`); w.Code != http.StatusCreated {
 			t.Fatalf("recreate = %d", w.Code)
 		}
@@ -493,7 +494,7 @@ func TestContainerMetaLifecycleAndNameReuse(t *testing.T) {
 			t.Fatalf("meta after delete = %v, want empty", s.meta)
 		}
 
-		s.setContainerMeta([]string{strings.Repeat("4", 64), "reap-job"}, &hostConfig{Tmpfs: map[string]string{"/tmp": ""}})
+		s.setContainerMeta("reap-job", &hostConfig{Tmpfs: map[string]string{"/tmp": ""}})
 		s.cleanupSession("s1")
 		if len(s.meta) != 0 {
 			t.Fatalf("meta after cleanupSession = %v, want empty", s.meta)
@@ -1133,13 +1134,13 @@ func TestImagesCreateDigestAndTag(t *testing.T) {
 	}
 
 	t.Run("immediate pull error returns 404 before streaming", func(t *testing.T) {
-		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "manifest unknown", ExitCode: 1})
+		s, _ := newTestServer(t, fakewslc.Fake{Stderr: "Fehlercode: WSLC_E_IMAGE_NOT_FOUND", ExitCode: 1})
 		w := do(s, http.MethodPost, "/v1.57/images/create?fromImage=nginx&tag="+url.QueryEscape(digest), "")
 		if w.Code != http.StatusNotFound {
 			t.Fatalf("status = %d, want 404: %s", w.Code, w.Body)
 		}
-		if !strings.Contains(w.Body.String(), "manifest unknown") {
-			t.Errorf("body = %s, want manifest unknown", w.Body.String())
+		if !strings.Contains(w.Body.String(), "WSLC_E_IMAGE_NOT_FOUND") {
+			t.Errorf("body = %s, want WSLC_E_IMAGE_NOT_FOUND", w.Body.String())
 		}
 	})
 

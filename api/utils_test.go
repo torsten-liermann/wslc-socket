@@ -472,7 +472,6 @@ func TestBuildCreateArgs(t *testing.T) {
 			"--publish", "8080:80",
 			"--network", "backend",
 			"--restart", "on-failure:3",
-			"--rm",
 			"--cap-add", "NET_ADMIN",
 			"--cap-drop", "MKNOD",
 		}

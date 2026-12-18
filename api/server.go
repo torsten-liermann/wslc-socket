@@ -40,6 +40,10 @@ type Server struct {
 	startMu   sync.Mutex
 	startWait map[string][]chan bool
 	meta      map[string]*containerMeta
+	closed    bool
+	ctx       context.Context
+	cancel    context.CancelFunc
+	bgWG      sync.WaitGroup
 }
 
 // engineVersion is the version of wslc on this machine (what `wsl --version`
@@ -63,10 +67,13 @@ func CreateServer(wslBin string, opts ...gin.OptionFunc) (s *Server) {
 		slog.Error("panic in handler", "path", c.Request.URL.Path, "panic", err, "stack", string(debug.Stack()))
 		c.AbortWithStatusJSON(http.StatusInternalServerError, gin.H{"message": ERROR_500})
 	}))
+	ctx, cancel := context.WithCancel(context.Background())
 	s = &Server{
 		engine: engine,
 		Store:  storage.NewStore(),
 		WSL:    wslc.NewWSLContainer(wslBin),
+		ctx:    ctx,
+		cancel: cancel,
 	}
 
 	s.engine.Use(func(c *gin.Context) {
@@ -191,8 +198,13 @@ func (s *Server) EnableSessionReaper() {
 }
 
 // Close releases background resources held by the server, such as active
-// Testcontainers session watchers.
+// auto-remove watchers and Testcontainers session watchers.
 func (s *Server) Close() {
+	s.startMu.Lock()
+	s.closed = true
+	s.startMu.Unlock()
+	s.cancel()
+	s.bgWG.Wait()
 	if s.reaper != nil {
 		s.reaper.Close()
 	}

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/binary"
@@ -371,11 +372,88 @@ func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
 	if w := do(s, http.MethodPost, "/v1.57/containers/rmfail/start", ""); w.Code != http.StatusInternalServerError {
 		t.Fatalf("start = %d, want 500", w.Code)
 	}
-	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "rmfail"}) {
-		t.Errorf("last call = %q, want forced rm of AutoRemove container", got)
+	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "--volumes", "rmfail"}) {
+		t.Errorf("last call = %q, want forced rm --volumes of AutoRemove container", got)
 	}
 	if len(s.meta) != 0 {
 		t.Errorf("meta after failed --rm start = %v, want empty", s.meta)
+	}
+}
+
+// Fast-exiting `docker run --rm` containers must not be removed until the
+// attached `logs --follow` stream finishes reading their output.
+func TestAutoRemoveWaitsForAttachBeforeRemoving(t *testing.T) {
+	realID := strings.Repeat("e", 64)
+	dieEvt := `{"Action":"die","timeNano":2000000000,"Actor":{"ID":"` + realID + `","Attributes":{"name":"fast","exitCode":"0"}}}` + "\n"
+	s, rec := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container create":  {Stdout: realID + "\n"},
+			"container inspect": {Stdout: `[{"Id":"` + realID + `","Name":"/fast","Created":"1970-01-01T00:00:01Z","State":{"Status":"created","Running":false}}]`},
+			"container start":   {},
+			"events":            {Stdout: dieEvt},
+			"container logs":    {Delay: 120 * time.Millisecond, Stdout: "hi\n", SkipStdin: true},
+			"container rm":      {},
+		},
+	})
+	cw := do(s, http.MethodPost, "/v1.57/containers/create?name=fast", `{"Image":"alpine","HostConfig":{"AutoRemove":true}}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
+	}
+	createID := decode[map[string]any](t, cw)["Id"].(string)
+
+	srv := httptest.NewServer(s.engine)
+	defer srv.Close()
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/"+createID+"/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	br := bufio.NewReader(conn)
+	statusLine, err := br.ReadString('\n')
+	if err != nil || !strings.HasPrefix(statusLine, "HTTP/1.1 101") {
+		t.Fatalf("status = %q, err = %v", statusLine, err)
+	}
+	for {
+		line, err := br.ReadString('\n')
+		if err != nil {
+			t.Fatalf("read headers: %v", err)
+		}
+		if line == "\r\n" {
+			break
+		}
+	}
+	if w := do(s, http.MethodPost, "/v1.57/containers/"+createID+"/start", ""); w.Code != http.StatusNoContent {
+		t.Fatalf("start = %d: %s", w.Code, w.Body)
+	}
+	body, err := io.ReadAll(br)
+	if err != nil {
+		t.Fatalf("read attach body: %v", err)
+	}
+	if o, _ := readFrames(t, body); o != "hi\n" {
+		t.Errorf("stdout = %q, want hi\\n", o)
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	var logsIdx, rmIdx = -1, -1
+	for time.Now().Before(deadline) {
+		logsIdx, rmIdx = -1, -1
+		for i, call := range rec.Calls() {
+			if len(call) >= 2 && call[0] == "container" && call[1] == "logs" {
+				logsIdx = i
+			}
+			if slices.Equal(call, []string{"container", "rm", "--force", "--volumes", "fast"}) {
+				rmIdx = i
+			}
+		}
+		if rmIdx >= 0 {
+			break
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if logsIdx < 0 || rmIdx < 0 || rmIdx < logsIdx {
+		t.Fatalf("expected logs before rm --force --volumes; calls=%q", rec.Calls())
 	}
 }
 
