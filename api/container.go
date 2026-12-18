@@ -454,6 +454,18 @@ func (s *Server) containerInspect(c *gin.Context) {
 	if obj["Platform"] == nil {
 		obj["Platform"] = "linux"
 	}
+	// wslc container inspect places port bindings under top-level "Ports"
+	// instead of "NetworkSettings.Ports", where Docker clients read them.
+	if ports, ok := obj["Ports"]; ok && ports != nil {
+		ns, _ := obj["NetworkSettings"].(map[string]any)
+		if ns == nil {
+			ns = map[string]any{}
+			obj["NetworkSettings"] = ns
+		}
+		if ns["Ports"] == nil {
+			ns["Ports"] = ports
+		}
+	}
 	c.JSON(http.StatusOK, obj)
 }
 

@@ -502,6 +502,61 @@ func TestContainerInspectUnwrapsArray(t *testing.T) {
 	}
 }
 
+func TestContainerInspectMapsPortsIntoNetworkSettings(t *testing.T) {
+	t.Run("with existing NetworkSettings", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/db","Ports":{"5432/tcp":[{"HostIp":"127.0.0.1","HostPort":"54321"}]},"NetworkSettings":{"Networks":{"bridge":{"IPAddress":"172.17.0.2"}}}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/db/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		ns := got["NetworkSettings"].(map[string]any)
+		ports := ns["Ports"].(map[string]any)
+		bindings := ports["5432/tcp"].([]any)
+		if len(bindings) != 1 {
+			t.Fatalf("bindings = %v", bindings)
+		}
+		b := bindings[0].(map[string]any)
+		if b["HostIp"] != "127.0.0.1" || b["HostPort"] != "54321" {
+			t.Errorf("binding = %v", b)
+		}
+		if ns["Networks"].(map[string]any)["bridge"].(map[string]any)["IPAddress"] != "172.17.0.2" {
+			t.Errorf("Networks lost: %v", ns["Networks"])
+		}
+	})
+
+	t.Run("without NetworkSettings", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/web","Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"18080"}]}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		ns := got["NetworkSettings"].(map[string]any)
+		ports := ns["Ports"].(map[string]any)
+		b := ports["80/tcp"].([]any)[0].(map[string]any)
+		if b["HostPort"] != "18080" {
+			t.Errorf("binding = %v", b)
+		}
+	})
+
+	t.Run("keeps existing NetworkSettings.Ports", func(t *testing.T) {
+		raw := `[{"Id":"c1","Name":"/web","Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"9999"}]},"NetworkSettings":{"Ports":{"80/tcp":[{"HostIp":"127.0.0.1","HostPort":"8080"}]}}}]`
+		s, _ := newTestServer(t, fakewslc.Fake{Stdout: raw})
+		w := do(s, http.MethodGet, "/v1.57/containers/web/json", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("status %d: %s", w.Code, w.Body)
+		}
+		got := decode[map[string]any](t, w)
+		b := got["NetworkSettings"].(map[string]any)["Ports"].(map[string]any)["80/tcp"].([]any)[0].(map[string]any)
+		if b["HostPort"] != "8080" {
+			t.Errorf("HostPort = %v, want existing 8080 preserved", b["HostPort"])
+		}
+	})
+}
+
 // wslc 3.0.5 prints the network summary with booleans as strings.
 const networkSummaryLine = `{"CreatedAt":"2026-12-04 03:56:26.517740956 +0000 UTC","Driver":"bridge","ID":"301f4c7da41b","IPv4":"true","IPv6":"false","Internal":"false","Labels":"","Name":"bridge","Scope":"local"}`
 
