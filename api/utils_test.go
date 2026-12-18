@@ -533,6 +533,57 @@ func TestBuildCreateArgs(t *testing.T) {
 			t.Errorf("opts = %q", opts)
 		}
 	})
+
+	t.Run("ephemeral ports and host IP bindings", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "nginx",
+			HostConfig: &hostConfig{
+				PortBindings: map[string][]portBinding{
+					"80/tcp":   {{HostPort: ""}},
+					"443/tcp":  {{HostIP: "127.0.0.1", HostPort: ""}},
+					"8080/tcp": {{HostIP: "127.0.0.1", HostPort: "18080"}},
+					"8443/tcp": {{HostIP: "::1", HostPort: ""}},
+					"53/udp":   {{HostPort: "0"}},
+					"5432/tcp": {},
+				},
+			},
+		})
+		want := []string{
+			"--publish", "127.0.0.1::443",
+			"--publish", "53/udp",
+			"--publish", "5432",
+			"--publish", "80",
+			"--publish", "127.0.0.1:18080:8080",
+			"--publish", "[::1]::8443",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
+
+	t.Run("publish all ports includes runtime exposed ports", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "postgres:16-alpine",
+			ExposedPorts: map[string]struct{}{
+				"5432/tcp": {},
+				"8080/tcp": {},
+			},
+			HostConfig: &hostConfig{
+				PortBindings: map[string][]portBinding{
+					"8080/tcp": {{HostIP: "127.0.0.1", HostPort: "18080"}},
+				},
+				PublishAllPorts: true,
+			},
+		})
+		want := []string{
+			"--publish", "127.0.0.1:18080:8080",
+			"--publish", "5432",
+			"--publish-all",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
 }
 
 func TestCreatedUnix(t *testing.T) {

@@ -108,6 +108,7 @@ type hostConfig struct {
 	NanoCpus        int64                    `json:"NanoCpus,omitempty"`
 	NetworkMode     string                   `json:"NetworkMode,omitempty"`
 	PortBindings    map[string][]portBinding `json:"PortBindings,omitempty"`
+	PublishAllPorts bool                     `json:"PublishAllPorts,omitempty"`
 	RestartPolicy   restartPolicy            `json:"RestartPolicy,omitempty"`
 	AutoRemove      bool                     `json:"AutoRemove,omitempty"`
 	Privileged      bool                     `json:"Privileged,omitempty"`
@@ -156,6 +157,50 @@ func parseBind(b string) (src, dst, mode string, ok bool) {
 		return "", "", "", false
 	}
 	return src, dst, mode, true
+}
+
+// formatPublishArg builds a `wslc container create --publish` argument from a
+// Docker PortBindings entry. wslc rejects a leading colon like ":80" when no
+// host port is set, so ephemeral ports are passed as "<port>" or "<ip>::<port>".
+func formatPublishArg(containerPort string, pb portBinding) string {
+	port, proto, _ := strings.Cut(strings.TrimSpace(containerPort), "/")
+	target := port
+	if proto != "" && proto != "tcp" {
+		target = port + "/" + proto
+	}
+	hostIP := strings.TrimSpace(pb.HostIP)
+	if strings.Contains(hostIP, ":") && !(strings.HasPrefix(hostIP, "[") && strings.HasSuffix(hostIP, "]")) {
+		hostIP = "[" + hostIP + "]"
+	}
+	hostPort := strings.TrimSpace(pb.HostPort)
+	if hostPort == "0" {
+		hostPort = ""
+	}
+	switch {
+	case hostIP != "" && hostPort != "":
+		return hostIP + ":" + hostPort + ":" + target
+	case hostIP != "":
+		return hostIP + "::" + target
+	case hostPort != "":
+		return hostPort + ":" + target
+	default:
+		return target
+	}
+}
+
+func hasPortBinding(bindings map[string][]portBinding, port string) bool {
+	if _, ok := bindings[port]; ok {
+		return true
+	}
+	if !strings.Contains(port, "/") {
+		_, ok := bindings[port+"/tcp"]
+		return ok
+	}
+	if base, ok := strings.CutSuffix(port, "/tcp"); ok {
+		_, found := bindings[base]
+		return found
+	}
+	return false
 }
 
 // buildCreateArgs translates a Docker container create request into wslc
@@ -243,11 +288,37 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			}
 			opts = append(opts, "--mount", spec)
 		}
-		for containerPort, bindings := range hc.PortBindings {
-			for _, pb := range bindings {
-				pub := pb.HostPort + ":" + strings.Split(containerPort, "/")[0]
-				opts = append(opts, "--publish", pub)
+		if len(hc.PortBindings) > 0 {
+			ports := make([]string, 0, len(hc.PortBindings))
+			for p := range hc.PortBindings {
+				ports = append(ports, p)
 			}
+			sort.Strings(ports)
+			for _, containerPort := range ports {
+				bindings := hc.PortBindings[containerPort]
+				if len(bindings) == 0 {
+					opts = append(opts, "--publish", formatPublishArg(containerPort, portBinding{}))
+					continue
+				}
+				for _, pb := range bindings {
+					opts = append(opts, "--publish", formatPublishArg(containerPort, pb))
+				}
+			}
+		}
+		if hc.PublishAllPorts {
+			if len(req.ExposedPorts) > 0 {
+				exposed := make([]string, 0, len(req.ExposedPorts))
+				for p := range req.ExposedPorts {
+					if !hasPortBinding(hc.PortBindings, p) {
+						exposed = append(exposed, p)
+					}
+				}
+				sort.Strings(exposed)
+				for _, p := range exposed {
+					opts = append(opts, "--publish", formatPublishArg(p, portBinding{}))
+				}
+			}
+			opts = append(opts, "--publish-all")
 		}
 		if hc.NetworkMode != "" && hc.NetworkMode != "default" && hc.NetworkMode != "host" {
 			opts = append(opts, "--network", hc.NetworkMode)
