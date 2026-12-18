@@ -416,9 +416,18 @@ func (s *Server) imagePrune(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	_, _ = s.WSL.ImagePrune("--force")
+	filters, err := pruneFilterArgs(c.Query("filters"), "dangling", "until", "label", "label!")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	out, err := s.WSL.ImagePrune(append([]string{"--force"}, filters...)...)
+	if err != nil {
+		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ImagesDeleted":  []string{},
-		"SpaceReclaimed": 0,
+		"ImagesDeleted":  parsePrunedImages(out),
+		"SpaceReclaimed": parseReclaimedSpace(out),
 	})
 }

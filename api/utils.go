@@ -635,34 +635,18 @@ func rfc3339(s string) string {
 // `--filter key=value` options. Docker sends {"key":{"value":true}}; old
 // clients send {"key":["value"]}. Repeating a key means OR in both.
 func filterArgs(raw string) ([]string, error) {
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return nil, nil
+	parsed, err := parseFilters(raw)
+	if err != nil || len(parsed) == 0 {
+		return nil, err
 	}
-	var byKey map[string]json.RawMessage
-	if err := json.Unmarshal([]byte(raw), &byKey); err != nil {
-		return nil, fmt.Errorf("invalid filters: %w", err)
-	}
-	keys := make([]string, 0, len(byKey))
-	for k := range byKey {
+	keys := make([]string, 0, len(parsed))
+	for k := range parsed {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	var args []string
 	for _, k := range keys {
-		var values []string
-		var set map[string]bool
-		if err := json.Unmarshal(byKey[k], &set); err == nil {
-			for v, on := range set {
-				if on {
-					values = append(values, v)
-				}
-			}
-		} else if err := json.Unmarshal(byKey[k], &values); err != nil {
-			return nil, fmt.Errorf("invalid filters: %q is neither an object nor a list", k)
-		}
-		sort.Strings(values)
-		for _, v := range values {
+		for _, v := range parsed[k] {
 			args = append(args, "--filter", k+"="+v)
 		}
 	}

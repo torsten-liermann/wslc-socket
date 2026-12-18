@@ -338,15 +338,47 @@ func (s *Server) systemPrune(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	_, _ = s.WSL.ContainerPrune("--force")
-	_, _ = s.WSL.ImagePrune("--force")
-	_, _ = s.WSL.NetworkPrune("--force")
-	_, _ = s.WSL.VolumePrune("--force")
+	parsed, err := parseFilters(c.Query("filters"))
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	commonFilters, err := buildPruneFilterArgs(parsed, "until", "label", "label!")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	cOut, err := s.WSL.ContainerPrune(append([]string{"--force"}, commonFilters...)...)
+	if err != nil {
+		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		return
+	}
+	iOut, err := s.WSL.ImagePrune(append([]string{"--force"}, commonFilters...)...)
+	if err != nil {
+		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		return
+	}
+	nOut, err := s.WSL.NetworkPrune(append([]string{"--force"}, commonFilters...)...)
+	if err != nil {
+		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		return
+	}
+	volumesDeleted := []string{}
+	var volReclaimed int64
+	if _, hasUntil := parsed["until"]; !hasUntil {
+		vOut, err := s.WSL.VolumePrune(append([]string{"--force"}, commonFilters...)...)
+		if err != nil {
+			c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+			return
+		}
+		volumesDeleted = parsePrunedItems(vOut)
+		volReclaimed = parseReclaimedSpace(vOut)
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": []string{},
-		"ImagesDeleted":     []string{},
-		"NetworksDeleted":   []string{},
-		"VolumesDeleted":    []string{},
-		"SpaceReclaimed":    0,
+		"ContainersDeleted": parsePrunedItems(cOut),
+		"ImagesDeleted":     parsePrunedImages(iOut),
+		"NetworksDeleted":   parsePrunedItems(nOut),
+		"VolumesDeleted":    volumesDeleted,
+		"SpaceReclaimed":    parseReclaimedSpace(cOut) + parseReclaimedSpace(iOut) + volReclaimed,
 	})
 }

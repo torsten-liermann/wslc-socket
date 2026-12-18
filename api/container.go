@@ -1162,7 +1162,11 @@ func (s *Server) containerDelete(c *gin.Context) {
 	id := c.Param("id")
 	name := s.lookupContainerName(id)
 	force := c.Query("force") == "1" || c.Query("force") == "true"
-	if _, err := s.WSL.ContainerRemove(name, force); err != nil {
+	var opts []string
+	if isTruthy(c.Query("v")) {
+		opts = append(opts, "--volumes")
+	}
+	if _, err := s.WSL.ContainerRemove(name, force, opts...); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
@@ -1175,9 +1179,18 @@ func (s *Server) containersPrune(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	_, _ = s.WSL.ContainerPrune("--force")
+	filters, err := pruneFilterArgs(c.Query("filters"), "until", "label", "label!")
+	if err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
+	}
+	out, err := s.WSL.ContainerPrune(append([]string{"--force"}, filters...)...)
+	if err != nil {
+		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+		return
+	}
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": []string{},
-		"SpaceReclaimed":    0,
+		"ContainersDeleted": parsePrunedItems(out),
+		"SpaceReclaimed":    parseReclaimedSpace(out),
 	})
 }
