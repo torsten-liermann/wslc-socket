@@ -213,6 +213,7 @@ func setupLogging(debug bool) slog.Level {
 func run(ctx context.Context, o options) error {
 	api.Build = buildInfo()
 	server := api.CreateServer(o.wsl)
+	defer server.Close()
 	server.WSL.Session = o.session
 	bin := server.WSL.BinaryOrDefault()
 	slog.Info("starting", "version", version, "wslc", bin, "session", o.session)
