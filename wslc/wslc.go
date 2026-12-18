@@ -9,6 +9,7 @@ package wslc
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -124,6 +125,13 @@ func (w *WSLContainer) Command(args ...string) *exec.Cmd {
 	full := append(w.globalArgs(), args...)
 	slog.Debug("wslc stream", "args", RedactArgs(full))
 	return exec.Command(w.BinaryOrDefault(), full...)
+}
+
+// CommandContext is like Command but kills the process if ctx becomes done.
+func (w *WSLContainer) CommandContext(ctx context.Context, args ...string) *exec.Cmd {
+	full := append(w.globalArgs(), args...)
+	slog.Debug("wslc stream", "args", RedactArgs(full))
+	return exec.CommandContext(ctx, w.BinaryOrDefault(), full...)
 }
 
 func exitCode(err error) int {

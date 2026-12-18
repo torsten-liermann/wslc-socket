@@ -5,8 +5,12 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"io"
+	"maps"
 	"net"
 	"net/http"
+	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -124,6 +128,44 @@ func str(v any) string {
 		b, _ := json.Marshal(v)
 		return string(b)
 	}
+}
+
+// spoolTempFile copies r into a temporary file rewound to offset 0. wslc
+// fails with unexpected EOF on larger tar streams when reading stdin from a
+// pipe on Windows; passing an *os.File hands a real file handle to the child.
+func spoolTempFile(pattern string, r io.Reader) (*os.File, func(), error) {
+	f, err := os.CreateTemp("", pattern)
+	if err != nil {
+		return nil, nil, err
+	}
+	cleanup := func() {
+		f.Close()
+		os.Remove(f.Name())
+	}
+	if _, err := io.Copy(f, r); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		cleanup()
+		return nil, nil, err
+	}
+	return f, cleanup, nil
+}
+
+// containerRowName returns the container name or ID from a wslc list row.
+func containerRowName(o map[string]any) string {
+	if list, ok := o["Names"].([]any); ok && len(list) > 0 {
+		if n := strings.TrimPrefix(str(list[0]), "/"); n != "" {
+			return n
+		}
+	}
+	for _, key := range []string{"Names", "Name", "ID", "Id"} {
+		if n := strings.TrimPrefix(str(o[key]), "/"); n != "" {
+			return n
+		}
+	}
+	return ""
 }
 
 // lookupContainerName resolves a hex Docker ID to the wslc container name.
@@ -430,10 +472,7 @@ func parseContainerPorts(v any) []map[string]any {
 	if arr := normalizeObjectSlice(v); len(arr) > 0 {
 		return arr
 	}
-	raw, ok := v.(string)
-	if !ok {
-		return []map[string]any{}
-	}
+	raw, _ := v.(string)
 	raw = strings.TrimSpace(raw)
 	if raw == "" || raw == "null" || raw == "[]" {
 		return []map[string]any{}
@@ -444,93 +483,64 @@ func parseContainerPorts(v any) []map[string]any {
 		if entry == "" {
 			continue
 		}
-		if hostPart, containerPart, hasArrow := strings.Cut(entry, "->"); hasArrow {
-			hostIP, hostRange, ok := splitHostPortRange(strings.TrimSpace(hostPart))
-			if !ok {
-				continue
-			}
-			privRange, proto := splitPortProto(strings.TrimSpace(containerPart))
-			pubStart, pubEnd, ok1 := parsePortRange(hostRange)
-			privStart, privEnd, ok2 := parsePortRange(privRange)
-			if !ok1 || !ok2 || (pubEnd-pubStart) != (privEnd-privStart) {
-				continue
-			}
-			for i := 0; i <= privEnd-privStart; i++ {
-				p := map[string]any{
-					"PrivatePort": privStart + i,
-					"PublicPort":  pubStart + i,
-					"Type":        proto,
-				}
-				if hostIP != "" {
-					p["IP"] = hostIP
-				}
-				out = append(out, p)
-			}
-		} else {
-			privRange, proto := splitPortProto(entry)
-			privStart, privEnd, ok := parsePortRange(privRange)
-			if !ok {
-				continue
-			}
+		hostPart, containerPart, hasArrow := strings.Cut(entry, "->")
+		if !hasArrow {
+			containerPart, hostPart = entry, ""
+		}
+		privRange, proto, hasProto := strings.Cut(strings.TrimSpace(containerPart), "/")
+		if !hasProto || proto == "" {
+			proto = "tcp"
+		}
+		privStart, privEnd, ok := parsePortRange(privRange)
+		if !ok {
+			continue
+		}
+		if !hasArrow {
 			for port := privStart; port <= privEnd; port++ {
-				out = append(out, map[string]any{
-					"PrivatePort": port,
-					"Type":        proto,
-				})
+				out = append(out, map[string]any{"PrivatePort": port, "Type": proto})
 			}
+			continue
+		}
+		hostIP, hostRange := "", strings.TrimSpace(hostPart)
+		if strings.Contains(hostRange, ":") {
+			var err error
+			if hostIP, hostRange, err = net.SplitHostPort(hostRange); err != nil {
+				continue
+			}
+		}
+		pubStart, pubEnd, ok := parsePortRange(hostRange)
+		if !ok || (pubEnd-pubStart) != (privEnd-privStart) {
+			continue
+		}
+		for i := 0; i <= privEnd-privStart; i++ {
+			p := map[string]any{"PrivatePort": privStart + i, "PublicPort": pubStart + i, "Type": proto}
+			if hostIP != "" {
+				p["IP"] = hostIP
+			}
+			out = append(out, p)
 		}
 	}
 	return out
 }
 
-func splitHostPortRange(s string) (ip, portRange string, ok bool) {
-	if strings.HasPrefix(s, "[") {
-		end := strings.IndexByte(s, ']')
-		if end < 0 || end+2 > len(s) || s[end+1] != ':' {
-			return "", "", false
-		}
-		return s[1:end], s[end+2:], true
-	}
-	idx := strings.LastIndexByte(s, ':')
-	if idx < 0 {
-		return "", s, true
-	}
-	return s[:idx], s[idx+1:], true
-}
-
-func splitPortProto(s string) (portRange, proto string) {
-	portRange, proto, hasProto := strings.Cut(s, "/")
-	if !hasProto || proto == "" {
-		proto = "tcp"
-	}
-	return strings.TrimSpace(portRange), strings.TrimSpace(proto)
-}
-
 func parsePortRange(s string) (start, end int, ok bool) {
-	s = strings.TrimSpace(s)
-	if a, b, isRange := strings.Cut(s, "-"); isRange {
-		p1, err1 := strconv.Atoi(strings.TrimSpace(a))
-		p2, err2 := strconv.Atoi(strings.TrimSpace(b))
-		if err1 != nil || err2 != nil || p1 < 0 || p2 < p1 || p2 > 65535 {
-			return 0, 0, false
-		}
-		return p1, p2, true
-	}
-	p, err := strconv.Atoi(s)
-	if err != nil || p < 0 || p > 65535 {
+	a, b, isRange := strings.Cut(strings.TrimSpace(s), "-")
+	p1, err := strconv.Atoi(strings.TrimSpace(a))
+	if err != nil || p1 < 0 || p1 > 65535 {
 		return 0, 0, false
 	}
-	return p, p, true
+	if !isRange {
+		return p1, p1, true
+	}
+	p2, err := strconv.Atoi(strings.TrimSpace(b))
+	if err != nil || p2 < p1 || p2 > 65535 {
+		return 0, 0, false
+	}
+	return p1, p2, true
 }
 
 func normalizeContainerSummary(o map[string]any) gin.H {
-	name := str(o["Name"])
-	if name == "" {
-		name = str(o["Names"])
-	}
-	if name == "" {
-		name = str(o["ID"])
-	}
+	name := containerRowName(o)
 	id := common.Sha256Hex(name)
 	names := []string{"/" + name}
 	if list, ok := o["Names"].([]any); ok && len(list) > 0 {
@@ -631,6 +641,37 @@ func rfc3339(s string) string {
 	return s
 }
 
+// parseFilters decodes Docker's JSON `filters` query parameter into a map from
+// filter key to its sorted active values. Keys present in the JSON object are
+// retained even when their value set is empty so callers can reject unknown keys.
+func parseFilters(raw string) (map[string][]string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return nil, nil
+	}
+	var byKey map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &byKey); err != nil {
+		return nil, fmt.Errorf("invalid filters: %w", err)
+	}
+	parsed := make(map[string][]string, len(byKey))
+	for k, rawVal := range byKey {
+		var values []string
+		var set map[string]bool
+		if err := json.Unmarshal(rawVal, &set); err == nil {
+			for v, on := range set {
+				if on {
+					values = append(values, v)
+				}
+			}
+		} else if err := json.Unmarshal(rawVal, &values); err != nil {
+			return nil, fmt.Errorf("invalid filters: %q is neither an object nor a list", k)
+		}
+		sort.Strings(values)
+		parsed[k] = values
+	}
+	return parsed, nil
+}
+
 // filterArgs turns the API's `filters` query parameter into wslc
 // `--filter key=value` options. Docker sends {"key":{"value":true}}; old
 // clients send {"key":["value"]}. Repeating a key means OR in both.
@@ -639,13 +680,8 @@ func filterArgs(raw string) ([]string, error) {
 	if err != nil || len(parsed) == 0 {
 		return nil, err
 	}
-	keys := make([]string, 0, len(parsed))
-	for k := range parsed {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
 	var args []string
-	for _, k := range keys {
+	for _, k := range slices.Sorted(maps.Keys(parsed)) {
 		for _, v := range parsed[k] {
 			args = append(args, "--filter", k+"="+v)
 		}

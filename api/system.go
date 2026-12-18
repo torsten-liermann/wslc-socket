@@ -123,7 +123,7 @@ func (s *Server) events(c *gin.Context) {
 	// line to a Docker event shape and forward.
 	// Since the WSLContainer.buildCmd buffers stdout, we exec wslc.exe
 	// directly here for streaming.
-	cmd := s.WSL.Command("events")
+	cmd := s.WSL.CommandContext(c.Request.Context(), "events")
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
@@ -137,11 +137,6 @@ func (s *Server) events(c *gin.Context) {
 
 	scanner := bufio.NewScanner(stdout)
 	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-	ctx := c.Request.Context()
-	go func() {
-		<-ctx.Done()
-		_ = cmd.Process.Kill()
-	}()
 	for scanner.Scan() {
 		raw := scanner.Bytes()
 		var wslcEvt map[string]any
@@ -339,46 +334,31 @@ func (s *Server) systemPrune(c *gin.Context) {
 		return
 	}
 	parsed, err := parseFilters(c.Query("filters"))
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	commonFilters, err := buildPruneFilterArgs(parsed, "until", "label", "label!")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	cOut, err := s.WSL.ContainerPrune(append([]string{"--force"}, commonFilters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
-		return
-	}
-	iOut, err := s.WSL.ImagePrune(append([]string{"--force"}, commonFilters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
-		return
-	}
-	nOut, err := s.WSL.NetworkPrune(append([]string{"--force"}, commonFilters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
-		return
-	}
-	volumesDeleted := []string{}
-	var volReclaimed int64
-	if _, hasUntil := parsed["until"]; !hasUntil {
-		vOut, err := s.WSL.VolumePrune(append([]string{"--force"}, commonFilters...)...)
-		if err != nil {
-			c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+	if err == nil {
+		var filters []string
+		filters, err = buildPruneFilterArgs(parsed, "until", "label", "label!")
+		if err == nil {
+			args := append([]string{"--force"}, filters...)
+			fns := []func(...string) (string, error){s.WSL.ContainerPrune, s.WSL.ImagePrune, s.WSL.NetworkPrune}
+			if len(parsed["until"]) == 0 {
+				fns = append(fns, s.WSL.VolumePrune)
+			}
+			outs := make([]string, 4)
+			for i, fn := range fns {
+				if outs[i], err = fn(args...); err != nil {
+					c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+					return
+				}
+			}
+			c.JSON(http.StatusOK, gin.H{
+				"ContainersDeleted": parsePrunedItems(outs[0]),
+				"ImagesDeleted":     parsePrunedImages(outs[1]),
+				"NetworksDeleted":   parsePrunedItems(outs[2]),
+				"VolumesDeleted":    parsePrunedItems(outs[3]),
+				"SpaceReclaimed":    parseReclaimedSpace(outs[0]) + parseReclaimedSpace(outs[1]) + parseReclaimedSpace(outs[3]),
+			})
 			return
 		}
-		volumesDeleted = parsePrunedItems(vOut)
-		volReclaimed = parseReclaimedSpace(vOut)
 	}
-	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": parsePrunedItems(cOut),
-		"ImagesDeleted":     parsePrunedImages(iOut),
-		"NetworksDeleted":   parsePrunedItems(nOut),
-		"VolumesDeleted":    volumesDeleted,
-		"SpaceReclaimed":    parseReclaimedSpace(cOut) + parseReclaimedSpace(iOut) + volReclaimed,
-	})
+	c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
 }

@@ -118,18 +118,8 @@ func (s *Server) volumeDelete(c *gin.Context) {
 }
 
 func (s *Server) volumesPrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	filters, err := pruneFilterArgs(c.Query("filters"), "label", "label!", "all")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	out, err := s.WSL.VolumePrune(append([]string{"--force"}, filters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+	out, ok := s.runPrune(c, []string{"label", "label!", "all"}, s.WSL.VolumePrune)
+	if !ok {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

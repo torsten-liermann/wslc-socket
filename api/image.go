@@ -2,12 +2,12 @@ package api
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
 	"os"
 	"strings"
-	"sync"
 
 	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/common"
@@ -49,25 +49,16 @@ func formatImageRef(image, tag string) string {
 	return image + ":" + tag
 }
 
-func isPullSummaryStatus(line string) bool {
-	return strings.Contains(line, "Downloaded newer image") ||
-		strings.Contains(line, "Image is up to date") ||
-		strings.Contains(line, "Download complete")
-}
-
 func (s *Server) imagesCreate(c *gin.Context) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
 	ref := formatImageRef(c.Query("fromImage"), c.Query("tag"))
-	cmd := s.WSL.Command("image", "pull", ref)
+	cmd := s.WSL.CommandContext(c.Request.Context(), "image", "pull", ref)
+	var errBuf bytes.Buffer
+	cmd.Stderr = &errBuf
 	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	stderrPipe, err := cmd.StderrPipe()
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -85,68 +76,25 @@ func (s *Server) imagesCreate(c *gin.Context) {
 		flusher.Flush()
 	}
 
-	var mu sync.Mutex
-	var sawSummary bool
-	var lastEmittedSummary bool
 	writeEvent := func(payload gin.H) {
 		b, _ := json.Marshal(payload)
 		b = append(b, '\n')
-		mu.Lock()
 		_, _ = c.Writer.Write(b)
 		if flusher != nil {
 			flusher.Flush()
 		}
-		mu.Unlock()
 	}
 
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-c.Request.Context().Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-done:
+	reader := bufio.NewReader(stdoutPipe)
+	for {
+		line, readErr := reader.ReadString('\n')
+		if trimmed := strings.TrimSpace(line); trimmed != "" {
+			writeEvent(gin.H{"status": trimmed, "id": ref})
 		}
-	}()
-
-	var errBuf strings.Builder
-	var wg sync.WaitGroup
-	wg.Add(2)
-	go func() {
-		defer wg.Done()
-		scanner := bufio.NewScanner(stdoutPipe)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := strings.TrimSpace(scanner.Text())
-			if line == "" {
-				continue
-			}
-			// wslc image pull prints a final line with only the canonical image
-			// reference after "Status: Downloaded newer image ..." / "Status: Image is up to date ...".
-			// Clients like docker-java inspect the last item's status to verify pull success,
-			// so skip that trailing bare reference line.
-			if sawSummary && !strings.Contains(line, " ") {
-				continue
-			}
-			isSummary := isPullSummaryStatus(line)
-			if isSummary {
-				sawSummary = true
-			}
-			lastEmittedSummary = isSummary
-			writeEvent(gin.H{
-				"status": line,
-				"id":     ref,
-			})
+		if readErr != nil {
+			break
 		}
-	}()
-	go func() {
-		defer wg.Done()
-		b, _ := io.ReadAll(stderrPipe)
-		errBuf.Write(b)
-	}()
-	wg.Wait()
+	}
 
 	if err := cmd.Wait(); err != nil {
 		msg := strings.TrimSpace(errBuf.String())
@@ -160,12 +108,9 @@ func (s *Server) imagesCreate(c *gin.Context) {
 		})
 		return
 	}
-	if !lastEmittedSummary {
-		writeEvent(gin.H{
-			"status": "Status: Downloaded newer image for " + ref,
-			"id":     ref,
-		})
-	}
+	// Emit a standard Docker completion status so clients such as docker-java
+	// recognize a finished pull regardless of wslc's output text or locale.
+	writeEvent(gin.H{"status": "Download complete", "id": ref})
 }
 
 func (s *Server) imageInspect(c *gin.Context) {
@@ -412,18 +357,8 @@ func (s *Server) imagesGetAll(c *gin.Context) {
 }
 
 func (s *Server) imagePrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	filters, err := pruneFilterArgs(c.Query("filters"), "dangling", "until", "label", "label!")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	out, err := s.WSL.ImagePrune(append([]string{"--force"}, filters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+	out, ok := s.runPrune(c, []string{"dangling", "until", "label", "label!"}, s.WSL.ImagePrune)
+	if !ok {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

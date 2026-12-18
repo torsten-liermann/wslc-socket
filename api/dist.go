@@ -1,12 +1,11 @@
 package api
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
-	"os"
-	"sort"
+	"slices"
 	"sync"
 
 	"github.com/gin-gonic/gin"
@@ -23,6 +22,54 @@ func (s *Server) distributionInspectByName(c *gin.Context, name string) {
 	} else {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 	}
+}
+
+// jsonStreamWriter wraps writes as Docker build JSON stream events in bounded
+// chunks and flushes immediately, avoiding scanner line-length limits.
+type jsonStreamWriter struct {
+	mu      sync.Mutex
+	w       io.Writer
+	flusher http.Flusher
+}
+
+func (sw *jsonStreamWriter) writeEvent(payload gin.H) error {
+	b, _ := json.Marshal(payload)
+	b = append(b, '\n')
+	sw.mu.Lock()
+	defer sw.mu.Unlock()
+	if _, err := sw.w.Write(b); err != nil {
+		return err
+	}
+	if sw.flusher != nil {
+		sw.flusher.Flush()
+	}
+	return nil
+}
+
+func (sw *jsonStreamWriter) Write(p []byte) (int, error) {
+	const maxChunk = 32 * 1024
+	for rem := p; len(rem) > 0; {
+		n := min(len(rem), maxChunk)
+		if err := sw.writeEvent(gin.H{"stream": string(rem[:n])}); err != nil {
+			return 0, err
+		}
+		rem = rem[n:]
+	}
+	return len(p), nil
+}
+
+func appendMapQueryFlags(opts []string, raw, flag string) ([]string, error) {
+	if raw == "" {
+		return opts, nil
+	}
+	var m map[string]string
+	if err := json.Unmarshal([]byte(raw), &m); err != nil {
+		return nil, err
+	}
+	for _, k := range slices.Sorted(maps.Keys(m)) {
+		opts = append(opts, flag, k+"="+m[k])
+	}
+	return opts, nil
 }
 
 func (s *Server) build(c *gin.Context) {
@@ -42,135 +89,54 @@ func (s *Server) build(c *gin.Context) {
 	if target := c.Query("target"); target != "" {
 		opts = append(opts, "--target", target)
 	}
-	if nc := c.Query("nocache"); nc == "1" || nc == "true" {
+	if isTruthy(c.Query("nocache")) {
 		opts = append(opts, "--no-cache")
 	}
 	if pull := c.Query("pull"); pull != "" && pull != "0" && pull != "false" {
 		opts = append(opts, "--pull")
 	}
-	if raw := c.Query("buildargs"); raw != "" {
-		var args map[string]string
-		if err := json.Unmarshal([]byte(raw), &args); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-			return
-		}
-		keys := make([]string, 0, len(args))
-		for k := range args {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			opts = append(opts, "--build-arg", k+"="+args[k])
-		}
+	var err error
+	if opts, err = appendMapQueryFlags(opts, c.Query("buildargs"), "--build-arg"); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
 	}
-	if raw := c.Query("labels"); raw != "" {
-		var labels map[string]string
-		if err := json.Unmarshal([]byte(raw), &labels); err != nil {
-			c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-			return
-		}
-		keys := make([]string, 0, len(labels))
-		for k := range labels {
-			keys = append(keys, k)
-		}
-		sort.Strings(keys)
-		for _, k := range keys {
-			opts = append(opts, "--label", k+"="+labels[k])
-		}
+	if opts, err = appendMapQueryFlags(opts, c.Query("labels"), "--label"); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
+		return
 	}
 
-	// Spool the build context tar to a real file handle: wslc reading stdin
-	// from a pipe fails with unexpected EOF on larger archives on Windows.
-	spool, err := os.CreateTemp("", "wslc-build-*.tar")
+	spool, cleanup, err := spoolTempFile("wslc-build-*.tar", c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer func() {
-		spool.Close()
-		os.Remove(spool.Name())
-	}()
-	if _, err := io.Copy(spool, c.Request.Body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "read build context: " + err.Error()})
-		return
-	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
+	defer cleanup()
 
 	args := append([]string{"image", "build", "--progress", "plain"}, opts...)
 	args = append(args, "-")
-	cmd := s.WSL.Command(args...)
+	cmd := s.WSL.CommandContext(c.Request.Context(), args...)
 	cmd.Stdin = spool
+	flusher, _ := c.Writer.(http.Flusher)
+	sw := &jsonStreamWriter{w: c.Writer, flusher: flusher}
+	cmd.Stdout = sw
+	cmd.Stderr = sw
 
-	stdoutPipe, err := cmd.StdoutPipe()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
-	stderrPipe, err := cmd.StderrPipe()
-	if err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
+	sw.mu.Lock()
 	if err := cmd.Start(); err != nil {
+		sw.mu.Unlock()
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-
 	c.Header("Content-Type", "application/json")
 	c.Status(http.StatusOK)
 	c.Writer.WriteHeaderNow()
-	flusher, _ := c.Writer.(http.Flusher)
 	if flusher != nil {
 		flusher.Flush()
 	}
+	sw.mu.Unlock()
 
-	var mu sync.Mutex
-	writeEvent := func(payload gin.H) {
-		b, _ := json.Marshal(payload)
-		b = append(b, '\n')
-		mu.Lock()
-		_, _ = c.Writer.Write(b)
-		if flusher != nil {
-			flusher.Flush()
-		}
-		mu.Unlock()
-	}
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-c.Request.Context().Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-done:
-		}
-	}()
-
-	var wg sync.WaitGroup
-	streamLines := func(r io.Reader) {
-		defer wg.Done()
-		scanner := bufio.NewScanner(r)
-		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
-		for scanner.Scan() {
-			line := scanner.Text()
-			if line == "" {
-				continue
-			}
-			writeEvent(gin.H{"stream": line + "\n"})
-		}
-	}
-	wg.Add(2)
-	go streamLines(stdoutPipe)
-	go streamLines(stderrPipe)
-	wg.Wait()
-
-	if err := cmd.Wait(); err != nil {
-		writeEvent(gin.H{
+	if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
+		_ = sw.writeEvent(gin.H{
 			"errorDetail": gin.H{"message": err.Error()},
 			"error":       err.Error(),
 		})

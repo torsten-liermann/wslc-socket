@@ -1,16 +1,16 @@
 package api
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
-	"os"
 	"runtime"
 	"slices"
-	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -47,14 +47,7 @@ func (s *Server) containersList(c *gin.Context) {
 	}
 	result := make([]gin.H, 0, len(objs))
 	for _, o := range objs {
-		name := str(o["Name"])
-		if name == "" {
-			name = str(o["Names"])
-		}
-		if name == "" {
-			name = str(o["ID"])
-		}
-		if name != "" {
+		if name := containerRowName(o); name != "" {
 			s.Store.Register(name)
 		}
 		result = append(result, normalizeContainerSummary(o))
@@ -289,33 +282,19 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			}
 			opts = append(opts, "--mount", spec)
 		}
-		if len(hc.PortBindings) > 0 {
-			ports := make([]string, 0, len(hc.PortBindings))
-			for p := range hc.PortBindings {
-				ports = append(ports, p)
+		for _, containerPort := range slices.Sorted(maps.Keys(hc.PortBindings)) {
+			bindings := hc.PortBindings[containerPort]
+			if len(bindings) == 0 {
+				opts = append(opts, "--publish", formatPublishArg(containerPort, portBinding{}))
+				continue
 			}
-			sort.Strings(ports)
-			for _, containerPort := range ports {
-				bindings := hc.PortBindings[containerPort]
-				if len(bindings) == 0 {
-					opts = append(opts, "--publish", formatPublishArg(containerPort, portBinding{}))
-					continue
-				}
-				for _, pb := range bindings {
-					opts = append(opts, "--publish", formatPublishArg(containerPort, pb))
-				}
+			for _, pb := range bindings {
+				opts = append(opts, "--publish", formatPublishArg(containerPort, pb))
 			}
 		}
 		if hc.PublishAllPorts {
-			if len(req.ExposedPorts) > 0 {
-				exposed := make([]string, 0, len(req.ExposedPorts))
-				for p := range req.ExposedPorts {
-					if !hasPortBinding(hc.PortBindings, p) {
-						exposed = append(exposed, p)
-					}
-				}
-				sort.Strings(exposed)
-				for _, p := range exposed {
+			for _, p := range slices.Sorted(maps.Keys(req.ExposedPorts)) {
+				if !hasPortBinding(hc.PortBindings, p) {
 					opts = append(opts, "--publish", formatPublishArg(p, portBinding{}))
 				}
 			}
@@ -327,19 +306,11 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 		if hc.NanoCpus > 0 {
 			opts = append(opts, "--cpus", strconv.FormatFloat(float64(hc.NanoCpus)/1e9, 'f', -1, 64))
 		}
-		if len(hc.Tmpfs) > 0 {
-			paths := make([]string, 0, len(hc.Tmpfs))
-			for p := range hc.Tmpfs {
-				paths = append(paths, p)
-			}
-			sort.Strings(paths)
-			for _, p := range paths {
-				val := strings.TrimSpace(hc.Tmpfs[p])
-				if val != "" {
-					opts = append(opts, "--tmpfs", p+":"+val)
-				} else {
-					opts = append(opts, "--tmpfs", p)
-				}
+		for _, p := range slices.Sorted(maps.Keys(hc.Tmpfs)) {
+			if val := strings.TrimSpace(hc.Tmpfs[p]); val != "" {
+				opts = append(opts, "--tmpfs", p+":"+val)
+			} else {
+				opts = append(opts, "--tmpfs", p)
 			}
 		}
 		if hc.NetworkMode != "" && hc.NetworkMode != "default" && hc.NetworkMode != "host" {
@@ -369,13 +340,8 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 		}
 	}
 	if req.NetworkingConfig != nil && len(req.NetworkingConfig.EndpointsConfig) > 0 {
-		netNames := make([]string, 0, len(req.NetworkingConfig.EndpointsConfig))
-		for k := range req.NetworkingConfig.EndpointsConfig {
-			netNames = append(netNames, k)
-		}
-		sort.Strings(netNames)
 		hasNetworkFlag := slices.Contains(opts, "--network")
-		for _, netName := range netNames {
+		for _, netName := range slices.Sorted(maps.Keys(req.NetworkingConfig.EndpointsConfig)) {
 			ep := req.NetworkingConfig.EndpointsConfig[netName]
 			if ep == nil {
 				continue
@@ -576,6 +542,22 @@ func (s *Server) containerUnpause(c *gin.Context) {
 
 var waitPollInterval = 200 * time.Millisecond
 
+func matchesContainerEvent(actorID, actorName, containerID, containerName string) bool {
+	if containerID != "" && actorID == containerID {
+		return true
+	}
+	return actorName == containerName || actorID == containerName
+}
+
+func eventSinceUnix(state map[string]any, obj map[string]any) int64 {
+	for _, raw := range []string{str(state["StartedAt"]), str(obj["Created"])} {
+		if t, err := time.Parse(time.RFC3339Nano, raw); err == nil && t.Year() > 1 {
+			return t.Unix()
+		}
+	}
+	return time.Now().Add(-time.Second).Unix()
+}
+
 func (s *Server) containerWait(c *gin.Context) {
 	writeDefaultHeader(c.Header)
 	if c.Request.Method != "POST" {
@@ -594,72 +576,102 @@ func (s *Server) containerWait(c *gin.Context) {
 	}
 
 	name := s.lookupContainerName(c.Param("id"))
-	ctx := c.Request.Context()
-	seen := false
-	seenRunning := false
-	lastExitCode := 0
+	out, err := s.WSL.ContainerInspect(name)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+
+	obj, _ := parseJSON(out)
+	state, _ := obj["State"].(map[string]any)
+	running, _ := state["Running"].(bool)
+	status := strings.ToLower(str(state["Status"]))
+	exitCode := 0
+	if v, ok := state["ExitCode"].(float64); ok {
+		exitCode = int(v)
+	}
+	containerID := str(obj["Id"])
+	containerName := strings.TrimPrefix(str(obj["Name"]), "/")
+	if containerName == "" {
+		containerName = name
+	}
 
 	done := func(code int) {
 		_ = json.NewEncoder(c.Writer).Encode(gin.H{"StatusCode": code, "Error": nil})
 		c.Writer.Flush()
 	}
+	sendHeaders := func() {
+		// Like dockerd, send the headers as soon as the container is known:
+		// the Docker client blocks in ContainerWait until they arrive and
+		// only then starts the container (docker run).
+		c.Header("Content-Type", "application/json")
+		c.Writer.WriteHeader(http.StatusOK)
+		c.Writer.WriteHeaderNow()
+		c.Writer.Flush()
+	}
 
-	for {
-		out, err := s.WSL.ContainerInspect(name)
-		if err != nil {
-			if !seen {
-				c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+	if (condition == "not-running" && !running) ||
+		(condition == "next-exit" && !running && (status == "exited" || status == "dead")) {
+		sendHeaders()
+		done(exitCode)
+		return
+	}
+
+	// Subscribe to native container events before flushing headers so an
+	// auto-removed (--rm) container's die event (carrying exitCode) is never
+	// lost between inspect polls.
+	waitCtx, cancel := context.WithCancel(c.Request.Context())
+	defer cancel()
+	cmd := s.WSL.CommandContext(waitCtx, "events", "--format", "json",
+		"--since", strconv.FormatInt(eventSinceUnix(state, obj), 10),
+		"--filter", "type=container",
+		"--filter", "container="+containerName)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	if err := cmd.Start(); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	defer cmd.Wait()
+	sendHeaders()
+
+	scanner := bufio.NewScanner(stdout)
+	scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		var evt struct {
+			Action string `json:"Action"`
+			Actor  struct {
+				ID         string            `json:"ID"`
+				Attributes map[string]string `json:"Attributes"`
+			} `json:"Actor"`
+		}
+		if json.Unmarshal(scanner.Bytes(), &evt) != nil {
+			continue
+		}
+		if !matchesContainerEvent(evt.Actor.ID, evt.Actor.Attributes["name"], containerID, containerName) {
+			continue
+		}
+		switch evt.Action {
+		case "die":
+			if code, perr := strconv.Atoi(evt.Actor.Attributes["exitCode"]); perr == nil {
+				exitCode = code
+			}
+			if condition != "removed" {
+				cancel()
+				done(exitCode)
 				return
 			}
-			// Container disappeared after we saw it (e.g. --rm or removed).
-			done(lastExitCode)
+		case "destroy":
+			cancel()
+			done(exitCode)
 			return
 		}
-		if !seen {
-			// Like dockerd, send the headers as soon as the container is known:
-			// the Docker client blocks in ContainerWait until they arrive and
-			// only then starts the container (docker run). Holding them back
-			// until the container exits deadlocks.
-			c.Header("Content-Type", "application/json")
-			c.Writer.WriteHeader(http.StatusOK)
-			c.Writer.WriteHeaderNow()
-			c.Writer.Flush()
-		}
-		seen = true
-
-		if obj, perr := parseJSON(out); perr == nil {
-			state, _ := obj["State"].(map[string]any)
-			running, _ := state["Running"].(bool)
-			status := strings.ToLower(str(state["Status"]))
-			if running {
-				seenRunning = true
-			}
-			exitCode := 0
-			if v, ok := state["ExitCode"].(float64); ok {
-				exitCode = int(v)
-			}
-			lastExitCode = exitCode
-			switch condition {
-			case "not-running":
-				if !running {
-					done(exitCode)
-					return
-				}
-			case "next-exit":
-				if !running && (seenRunning || status == "exited" || status == "dead") {
-					done(exitCode)
-					return
-				}
-			}
-		}
-
-		timer := time.NewTimer(waitPollInterval)
-		select {
-		case <-ctx.Done():
-			timer.Stop()
-			return
-		case <-timer.C:
-		}
+	}
+	if c.Request.Context().Err() == nil {
+		done(exitCode)
 	}
 }
 
@@ -676,26 +688,21 @@ func isTruthy(v string) bool {
 	return v == "1" || strings.EqualFold(v, "true")
 }
 
-func streamSelection(c *gin.Context) (wantStdout, wantStderr bool) {
-	so, hasStdout := c.GetQuery("stdout")
-	se, hasStderr := c.GetQuery("stderr")
-	if !hasStdout && !hasStderr {
-		return true, true
-	}
-	return isTruthy(so), isTruthy(se)
-}
-
 func (s *Server) containerLogs(c *gin.Context) {
 	if c.Request.Method != "GET" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	wantStdout, wantStderr := streamSelection(c)
+	wantStdout, wantStderr := isTruthy(c.Query("stdout")), isTruthy(c.Query("stderr"))
 	if !wantStdout && !wantStderr {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "You must choose at least one stream"})
 		return
 	}
 	name := s.lookupContainerName(c.Param("id"))
+	if _, err := s.WSL.ContainerInspect(name); err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
 	args := []string{"container", "logs"}
 	if isTruthy(c.Query("follow")) {
 		args = append(args, "--follow")
@@ -717,7 +724,7 @@ func (s *Server) containerLogs(c *gin.Context) {
 	}
 	args = append(args, name)
 
-	cmd := s.WSL.Command(args...)
+	cmd := s.WSL.CommandContext(c.Request.Context(), args...)
 	flusher, _ := c.Writer.(http.Flusher)
 	var mu sync.Mutex
 	cmd.Stdout = io.Discard
@@ -744,18 +751,6 @@ func (s *Server) containerLogs(c *gin.Context) {
 		flusher.Flush()
 	}
 	mu.Unlock()
-
-	done := make(chan struct{})
-	defer close(done)
-	go func() {
-		select {
-		case <-c.Request.Context().Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
-			}
-		case <-done:
-		}
-	}()
 
 	if err := cmd.Wait(); err != nil && c.Request.Context().Err() == nil {
 		slog.Debug("logs ended", "container", name, "err", err)
@@ -955,17 +950,20 @@ func (s *Server) containerAttach(c *gin.Context) {
 	writeHijackHeader(c, bufrw, multiplexedStream)
 
 	wantStdin := isTruthy(c.Query("stdin"))
-	wantStdout, wantStderr := streamSelection(c)
+	wantStdout, wantStderr := isTruthy(c.Query("stdout")), isTruthy(c.Query("stderr"))
+
+	attachCtx, cancelAttach := context.WithCancel(context.Background())
+	defer cancelAttach()
 
 	// Spawn `wslc container attach NAME` and pipe conn <-> process.
 	var mu sync.Mutex
-	waited := s.awaitStart(c.Request.Context(), name)
-	cmd := s.WSL.Command("container", "attach", name)
+	waited := s.awaitStart(attachCtx, name)
+	cmd := s.WSL.CommandContext(attachCtx, "container", "attach", name)
 	if waited {
 		// wslc attaches only to running containers, but docker run attaches
 		// before it starts the container. Follow the logs from the beginning
 		// instead, so a short-lived container loses no output (no stdin).
-		cmd = s.WSL.Command("container", "logs", "--follow", name)
+		cmd = s.WSL.CommandContext(attachCtx, "container", "logs", "--follow", name)
 	}
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
@@ -979,6 +977,8 @@ func (s *Server) containerAttach(c *gin.Context) {
 	// Feed stdin from our own goroutine instead of cmd.Stdin: exec.Cmd waits
 	// for its stdin copier, so a client that never closes its write side
 	// (such as `docker run --rm`) would hang after the process exits.
+	// Reading bufrw also detects client disconnect after hijack (where
+	// c.Request.Context() is detached) and cancels the wslc child.
 	var stdinPipe io.WriteCloser
 	if !waited && wantStdin {
 		if p, err := cmd.StdinPipe(); err == nil {
@@ -989,24 +989,19 @@ func (s *Server) containerAttach(c *gin.Context) {
 		slog.Debug("attach start failed", "container", name, "err", err)
 		return
 	}
-	if stdinPipe != nil {
-		go func() {
-			_, _ = io.Copy(stdinPipe, bufrw)
-			_ = stdinPipe.Close()
-		}()
-	}
-	done := make(chan struct{})
-	defer close(done)
 	go func() {
-		select {
-		case <-c.Request.Context().Done():
-			if cmd.Process != nil {
-				_ = cmd.Process.Kill()
+		if stdinPipe != nil {
+			_, copyErr := io.Copy(stdinPipe, bufrw)
+			_ = stdinPipe.Close()
+			if copyErr != nil {
+				cancelAttach()
 			}
-		case <-done:
+			return
 		}
+		_, _ = io.Copy(io.Discard, bufrw)
+		cancelAttach()
 	}()
-	if err := cmd.Wait(); err != nil {
+	if err := cmd.Wait(); err != nil && attachCtx.Err() == nil {
 		slog.Debug("attach ended", "container", name, "err", err)
 	}
 }
@@ -1122,31 +1117,12 @@ func (s *Server) containerArchivePut(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"message": "path parameter required"})
 		return
 	}
-	// The body is a tar archive to extract under path. wslc only extracts
-	// when the archive arrives on stdin ("cp - name:path"); given a .tar file
-	// as source it would copy the archive file itself into the container.
-	//
-	// It has to be a real file handle, though: wslc reading stdin from a pipe
-	// fails with "unexpected EOF" on larger archives (a 22 MB tar did; the
-	// same bytes from a file went through). Go only passes the handle
-	// straight to the child when Stdin is an *os.File, so spool it first.
-	spool, err := os.CreateTemp("", "wslc-socket-put-*.tar")
+	spool, cleanup, err := spoolTempFile("wslc-socket-put-*.tar", c.Request.Body)
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	defer func() {
-		spool.Close()
-		os.Remove(spool.Name())
-	}()
-	if _, err := io.Copy(spool, c.Request.Body); err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": "read archive: " + err.Error()})
-		return
-	}
-	if _, err := spool.Seek(0, io.SeekStart); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
-	}
+	defer cleanup()
 	if _, err := s.WSL.ContainerCpFromTar(spool, name+":"+path); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
@@ -1175,18 +1151,8 @@ func (s *Server) containerDelete(c *gin.Context) {
 }
 
 func (s *Server) containersPrune(c *gin.Context) {
-	if c.Request.Method != "POST" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	filters, err := pruneFilterArgs(c.Query("filters"), "until", "label", "label!")
-	if err != nil {
-		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
-		return
-	}
-	out, err := s.WSL.ContainerPrune(append([]string{"--force"}, filters...)...)
-	if err != nil {
-		c.JSON(pruneErrorStatus(err), gin.H{"message": err.Error()})
+	out, ok := s.runPrune(c, []string{"until", "label", "label!"}, s.WSL.ContainerPrune)
+	if !ok {
 		return
 	}
 	c.JSON(http.StatusOK, gin.H{

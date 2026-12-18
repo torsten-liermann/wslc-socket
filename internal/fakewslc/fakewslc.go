@@ -12,17 +12,15 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"testing"
+	"time"
 )
 
 const (
 	envActive = "FAKE_WSLC_ACTIVE"
 	envLog    = "FAKE_WSLC_LOG"
-	envStdout = "FAKE_WSLC_STDOUT_FILE" // a file, since output may hold NUL bytes
-	envStderr = "FAKE_WSLC_STDERR"
-	envExit   = "FAKE_WSLC_EXIT"
-	envNoIn   = "FAKE_WSLC_SKIP_STDIN"
+	envConfig = "FAKE_WSLC_CONFIG"
 )
 
 // Main must be the first thing TestMain calls. It returns normally when the
@@ -30,6 +28,18 @@ const (
 func Main() {
 	if os.Getenv(envActive) != "1" {
 		return
+	}
+	var cfg Fake
+	if b, err := os.ReadFile(os.Getenv(envConfig)); err == nil {
+		_ = json.Unmarshal(b, &cfg)
+	}
+	cmdLine := strings.Join(os.Args[1:], " ")
+	bestLen := -1
+	for prefix, route := range cfg.Routes {
+		if strings.HasPrefix(cmdLine, prefix) && len(prefix) > bestLen {
+			bestLen = len(prefix)
+			cfg = route
+		}
 	}
 	if path := os.Getenv(envLog); path != "" {
 		f, err := os.OpenFile(path, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
@@ -39,18 +49,22 @@ func Main() {
 		}
 		// Callers that don't set Stdin give us the null device, so this
 		// returns at once with nothing.
-		if os.Getenv(envNoIn) == "1" {
-			// Behave like a command that never reads its input.
-		} else if in, err := io.ReadAll(os.Stdin); err == nil {
-			_ = os.WriteFile(path+".stdin", in, 0o600)
+		if !cfg.SkipStdin {
+			if in, err := io.ReadAll(os.Stdin); err == nil {
+				_ = os.WriteFile(path+".stdin", in, 0o600)
+			}
 		}
 	}
-	if out, err := os.ReadFile(os.Getenv(envStdout)); err == nil {
-		_, _ = os.Stdout.Write(out)
+	if cfg.Stdout != "" {
+		_, _ = os.Stdout.WriteString(cfg.Stdout)
 	}
-	fmt.Fprint(os.Stderr, os.Getenv(envStderr))
-	code, _ := strconv.Atoi(os.Getenv(envExit))
-	os.Exit(code)
+	if cfg.Stderr != "" {
+		fmt.Fprint(os.Stderr, cfg.Stderr)
+	}
+	if cfg.Delay > 0 {
+		time.Sleep(cfg.Delay)
+	}
+	os.Exit(cfg.ExitCode)
 }
 
 // Fake describes what the fake binary answers on every call.
@@ -60,6 +74,10 @@ type Fake struct {
 	ExitCode int
 	// SkipStdin makes the fake exit without reading stdin, like `true`.
 	SkipStdin bool
+	// Delay sleeps before exiting (after writing output).
+	Delay time.Duration
+	// Routes overrides Fake when strings.Join(args, " ") matches a key prefix.
+	Routes map[string]Fake
 }
 
 // Recorder reads back the argument lists the fake received.
@@ -78,20 +96,17 @@ func Install(t *testing.T, f Fake) (bin string, rec *Recorder) {
 	}
 	dir := t.TempDir()
 	logPath := filepath.Join(dir, "calls.jsonl")
-	stdoutPath := filepath.Join(dir, "stdout")
-	if err := os.WriteFile(stdoutPath, []byte(f.Stdout), 0o600); err != nil {
-		t.Fatalf("write fake stdout: %v", err)
+	cfgPath := filepath.Join(dir, "config.json")
+	b, err := json.Marshal(f)
+	if err != nil {
+		t.Fatalf("marshal fake config: %v", err)
+	}
+	if err := os.WriteFile(cfgPath, b, 0o600); err != nil {
+		t.Fatalf("write fake config: %v", err)
 	}
 	t.Setenv(envActive, "1")
 	t.Setenv(envLog, logPath)
-	t.Setenv(envStdout, stdoutPath)
-	t.Setenv(envStderr, f.Stderr)
-	t.Setenv(envExit, strconv.Itoa(f.ExitCode))
-	if f.SkipStdin {
-		t.Setenv(envNoIn, "1")
-	} else {
-		t.Setenv(envNoIn, "")
-	}
+	t.Setenv(envConfig, cfgPath)
 	return exe, &Recorder{t: t, path: logPath}
 }
 

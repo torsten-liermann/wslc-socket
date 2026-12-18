@@ -227,6 +227,43 @@ func TestContainerAttachDoesNotHangOnOpenSocket(t *testing.T) {
 	}
 }
 
+func TestContainerAttachCancelsChildOnDisconnect(t *testing.T) {
+	s, _ := newTestServer(t, fakewslc.Fake{
+		Routes: map[string]fakewslc.Fake{
+			"container inspect": {Stdout: `[{"State":{"Status":"running"}}]`},
+			"container attach":  {Stdout: "ready\n", Delay: 10 * time.Second, SkipStdin: true},
+		},
+	})
+
+	handlerDone := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer close(handlerDone)
+		s.engine.ServeHTTP(w, r)
+	}))
+	defer srv.Close()
+
+	conn, err := net.Dial("tcp", strings.TrimPrefix(srv.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/web/attach?stdout=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+
+	buf := make([]byte, 256)
+	n, err := conn.Read(buf)
+	if err != nil || n == 0 {
+		t.Fatalf("read attach response: n=%d err=%v", n, err)
+	}
+	// Disconnect abruptly (like Ctrl+C) while wslc is still running.
+	_ = conn.Close()
+
+	select {
+	case <-handlerDone:
+	case <-time.After(3 * time.Second):
+		t.Fatal("containerAttach did not kill wslc child after client disconnect")
+	}
+}
+
 func TestContainerArchivePutLargeBody(t *testing.T) {
 	s, rec := newTestServer(t, fakewslc.Fake{})
 	body := strings.Repeat("x", 4<<20)
