@@ -11,10 +11,6 @@ func clientProcessID(net.Conn) (uint32, bool) {
 	return 0, false
 }
 
-func isPipeBroken(net.Conn) bool {
-	return false
-}
-
 type processWaiter struct{}
 
 func newProcessWaiter() *processWaiter { return &processWaiter{} }

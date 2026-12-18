@@ -7,8 +7,6 @@ import (
 	"net/http"
 	"strings"
 	"sync"
-
-	"github.com/jraylan/wslc-socket/common"
 )
 
 const (
@@ -196,7 +194,7 @@ func (s *Server) cleanupSession(sessionID string) {
 	out, err := s.WSL.ContainerList("--all", "--format", "json", "--filter", filter)
 	clean("container", out, err, containerRowName, func(t string) error {
 		_, err := s.WSL.ContainerRemove(t, true)
-		s.Store.Forget(common.Sha256Hex(t))
+		s.forgetContainer(t)
 		return err
 	})
 	out, err = s.WSL.NetworkList("--format", "json", "--filter", filter)

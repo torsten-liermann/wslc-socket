@@ -37,10 +37,9 @@ type Server struct {
 	versionOnce sync.Once
 	engineVer   string
 
-	startMu    sync.Mutex
-	startWait  map[string][]chan bool
-	autoRemove map[string]bool
-	tmpfs      map[string]map[string]string
+	startMu   sync.Mutex
+	startWait map[string][]chan bool
+	meta      map[string]*containerMeta
 }
 
 // engineVersion is the version of wslc on this machine (what `wsl --version`

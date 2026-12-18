@@ -355,8 +355,10 @@ func (s *Server) systemPrune(c *gin.Context) {
 			return
 		}
 	}
+	deletedContainers := parsePrunedItems(outs[0])
+	s.forgetContainer(deletedContainers...)
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": parsePrunedItems(outs[0]),
+		"ContainersDeleted": deletedContainers,
 		"ImagesDeleted":     parsePrunedImages(outs[1]),
 		"NetworksDeleted":   parsePrunedItems(outs[2]),
 		"VolumesDeleted":    parsePrunedItems(outs[3]),

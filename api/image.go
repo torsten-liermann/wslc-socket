@@ -110,7 +110,7 @@ func (s *Server) streamImageOp(c *gin.Context, verb, ref, doneStatus string) {
 			msg = err.Error()
 		}
 		if !started {
-			status := wslcErrorStatus(err)
+			status := wslcErrorStatus(msg)
 			if status == http.StatusInternalServerError && isImageNotFoundMsg(msg) {
 				status = http.StatusNotFound
 			}
@@ -135,9 +135,7 @@ func (s *Server) streamImageOp(c *gin.Context, verb, ref, doneStatus string) {
 
 func isImageNotFoundMsg(msg string) bool {
 	lower := strings.ToLower(msg)
-	return strings.Contains(msg, "WSLC_E_IMAGE_NOT_FOUND") ||
-		strings.Contains(lower, "not found") ||
-		strings.Contains(lower, "manifest unknown")
+	return strings.Contains(lower, "not found") || strings.Contains(lower, "manifest unknown")
 }
 
 func (s *Server) imageInspect(c *gin.Context) {
@@ -233,7 +231,7 @@ func (s *Server) imageDeleteByName(c *gin.Context, name string) {
 	}
 	force := c.Query("force") == "1" || c.Query("force") == "true"
 	if _, err := s.WSL.ImageRemove(name, force); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.JSON(http.StatusOK, []gin.H{{"Untagged": name}, {"Deleted": name}})
@@ -353,7 +351,7 @@ func (s *Server) saveImages(c *gin.Context, names ...string) {
 	defer os.Remove(tmp.Name())
 	tmp.Close()
 	if _, err := s.WSL.ImageSaveAll(tmp.Name(), names...); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	f, err := os.Open(tmp.Name())

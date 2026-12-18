@@ -2,6 +2,7 @@ package api
 
 import (
 	"bytes"
+	"context"
 	"encoding/binary"
 	"io"
 	"net"
@@ -304,12 +305,20 @@ func TestContainerAttachPreservesCloseWriteWithStdin(t *testing.T) {
 }
 
 func TestContainerAttachExitsOnFailedStart(t *testing.T) {
+	realID := strings.Repeat("b", 64)
 	s, rec := newTestServer(t, fakewslc.Fake{
 		Routes: map[string]fakewslc.Fake{
+			"container create":  {Stdout: realID + "\n"},
 			"container inspect": {Stdout: `[{"State":{"Status":"created"}}]`},
 			"container start":   {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
 		},
 	})
+	cw := do(s, http.MethodPost, "/v1.57/containers/create?name=bad", `{"Image":"alpine"}`)
+	if cw.Code != http.StatusCreated {
+		t.Fatalf("create = %d: %s", cw.Code, cw.Body)
+	}
+	createID := decode[map[string]any](t, cw)["Id"].(string)
+
 	srv := httptest.NewServer(s.engine)
 	defer srv.Close()
 
@@ -319,7 +328,8 @@ func TestContainerAttachExitsOnFailedStart(t *testing.T) {
 	}
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
-	_, _ = io.WriteString(conn, "POST /v1.57/containers/bad/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
+	// Attach by createID (resolves to 64-hex realID), start by container name ("bad").
+	_, _ = io.WriteString(conn, "POST /v1.57/containers/"+createID+"/attach?stdout=1&stderr=1&stream=1 HTTP/1.1\r\nHost: x\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n")
 
 	// Read the 101 header so we know watchStart is registered, then trigger a failed start.
 	buf := make([]byte, 256)
@@ -345,9 +355,10 @@ func TestContainerAttachExitsOnFailedStart(t *testing.T) {
 }
 
 func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
+	realID := strings.Repeat("c", 64)
 	s, rec := newTestServer(t, fakewslc.Fake{
 		Routes: map[string]fakewslc.Fake{
-			"container create": {Stdout: "rmfail\n"},
+			"container create": {Stdout: realID + "\n"},
 			"container start":  {Stderr: "stat /bin/sh: no such file or directory", ExitCode: 1},
 			"container rm":     {},
 		},
@@ -356,12 +367,28 @@ func TestContainerStartAutoRemoveCleansUpOnFailure(t *testing.T) {
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create = %d: %s", w.Code, w.Body)
 	}
-	id := decode[map[string]any](t, w)["Id"].(string)
-	if w := do(s, http.MethodPost, "/v1.57/containers/"+id+"/start", ""); w.Code != http.StatusInternalServerError {
+	// Start by container name even though wslc create returned a 64-hex ID.
+	if w := do(s, http.MethodPost, "/v1.57/containers/rmfail/start", ""); w.Code != http.StatusInternalServerError {
 		t.Fatalf("start = %d, want 500", w.Code)
 	}
 	if got := rec.Last(); !slices.Equal(got, []string{"container", "rm", "--force", "rmfail"}) {
 		t.Errorf("last call = %q, want forced rm of AutoRemove container", got)
+	}
+	if len(s.meta) != 0 {
+		t.Errorf("meta after failed --rm start = %v, want empty", s.meta)
+	}
+}
+
+func TestAwaitStartFastFailureBeforeInspect(t *testing.T) {
+	s, rec := newTestServer(t, fakewslc.Fake{Stderr: "WSLC_E_CONTAINER_NOT_FOUND", ExitCode: 1})
+	ch := make(chan bool, 1)
+	ch <- false
+	waited, started := s.awaitStart(context.Background(), "gone", ch)
+	if !waited || started {
+		t.Errorf("awaitStart = (%v, %v), want (true, false)", waited, started)
+	}
+	if calls := rec.Calls(); len(calls) != 0 {
+		t.Errorf("unexpected wslc calls when startCh already signaled failure: %q", calls)
 	}
 }
 

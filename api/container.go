@@ -398,7 +398,7 @@ func (s *Server) containersCreate(c *gin.Context) {
 	opts, cmdArgs := buildCreateArgs(&req)
 	out, err := s.WSL.ContainerCreate(name, req.Image, cmdArgs, opts...)
 	if err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	// Try to extract the real name from wslc output; fall back to the requested one.
@@ -416,14 +416,7 @@ func (s *Server) containersCreate(c *gin.Context) {
 		resolved = strings.TrimSpace(lines[len(lines)-1])
 	}
 	id := s.Store.Register(resolved)
-	if req.HostConfig != nil {
-		if req.HostConfig.AutoRemove {
-			s.setAutoRemove(resolved, true)
-		}
-		if len(req.HostConfig.Tmpfs) > 0 {
-			s.setTmpfs(resolved, req.HostConfig.Tmpfs)
-		}
-	}
+	s.setContainerMeta([]string{resolved, name}, req.HostConfig)
 	c.JSON(http.StatusCreated, gin.H{
 		"Id":       id,
 		"Warnings": []string{},
@@ -451,6 +444,7 @@ func (s *Server) containerInspect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	meta := s.getContainerMeta(name, str(obj["Id"]), strings.TrimPrefix(str(obj["Name"]), "/"))
 	// Advertise the same synthetic ID as list/create (sha256 of the wslc
 	// name), whether the client asked by name or by ID.
 	obj["Id"] = s.Store.Register(name)
@@ -475,14 +469,14 @@ func (s *Server) containerInspect(c *gin.Context) {
 			ns["Ports"] = ports
 		}
 	}
-	normalizeContainerInspect(obj, s.getTmpfs(name))
+	normalizeContainerInspect(obj, meta)
 	c.JSON(http.StatusOK, obj)
 }
 
 // normalizeContainerInspect fills Docker-API fields that wslc container inspect
 // omits so strongly typed clients (e.g. docker-java) do not see JSON null for
 // non-nullable booleans or integers. Existing values from wslc are preserved.
-func normalizeContainerInspect(obj map[string]any, tmpfs map[string]string) {
+func normalizeContainerInspect(obj map[string]any, meta containerMeta) {
 	setDefault(obj, "RestartCount", 0)
 	state, _ := obj["State"].(map[string]any)
 	if state == nil {
@@ -509,10 +503,10 @@ func normalizeContainerInspect(obj map[string]any, tmpfs map[string]string) {
 	setDefault(hc, "MemorySwap", 0)
 	setDefault(hc, "PidMode", "")
 	setDefault(hc, "Privileged", false)
-	setDefault(hc, "AutoRemove", false)
-	setDefault(hc, "PublishAllPorts", false)
-	if hc["Tmpfs"] == nil && len(tmpfs) > 0 {
-		hc["Tmpfs"] = tmpfs
+	setDefault(hc, "AutoRemove", meta.autoRemove)
+	setDefault(hc, "PublishAllPorts", meta.publishAllPorts)
+	if hc["Tmpfs"] == nil && len(meta.tmpfs) > 0 {
+		hc["Tmpfs"] = meta.tmpfs
 	}
 
 	if mounts, ok := obj["Mounts"].([]any); ok {
@@ -524,8 +518,8 @@ func normalizeContainerInspect(obj map[string]any, tmpfs map[string]string) {
 				continue
 			}
 			// dockerd exposes --tmpfs entries under HostConfig.Tmpfs rather than Mounts.
-			if str(m["Type"]) == "tmpfs" && len(tmpfs) > 0 {
-				if _, fromTmpfs := tmpfs[str(m["Destination"])]; fromTmpfs {
+			if str(m["Type"]) == "tmpfs" && len(meta.tmpfs) > 0 {
+				if _, fromTmpfs := meta.tmpfs[str(m["Destination"])]; fromTmpfs {
 					continue
 				}
 			}
@@ -538,23 +532,80 @@ func normalizeContainerInspect(obj map[string]any, tmpfs map[string]string) {
 	}
 }
 
-func (s *Server) setTmpfs(name string, m map[string]string) {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	if len(m) == 0 {
-		delete(s.tmpfs, name)
-		return
-	}
-	if s.tmpfs == nil {
-		s.tmpfs = map[string]map[string]string{}
-	}
-	s.tmpfs[name] = maps.Clone(m)
+type containerMeta struct {
+	keys            []string
+	autoRemove      bool
+	publishAllPorts bool
+	tmpfs           map[string]string
 }
 
-func (s *Server) getTmpfs(name string) map[string]string {
+func (s *Server) setContainerMeta(keys []string, hc *hostConfig) {
 	s.startMu.Lock()
 	defer s.startMu.Unlock()
-	return maps.Clone(s.tmpfs[name])
+	uniq := make([]string, 0, len(keys))
+	for _, k := range keys {
+		k = strings.TrimPrefix(strings.TrimSpace(k), "/")
+		if k != "" && !slices.Contains(uniq, k) {
+			uniq = append(uniq, k)
+		}
+	}
+	s.forgetMetaLocked(uniq...)
+	if len(uniq) == 0 {
+		return
+	}
+	m := &containerMeta{keys: uniq}
+	if hc != nil {
+		m.autoRemove = hc.AutoRemove
+		m.publishAllPorts = hc.PublishAllPorts
+		m.tmpfs = maps.Clone(hc.Tmpfs)
+	}
+	if s.meta == nil {
+		s.meta = map[string]*containerMeta{}
+	}
+	for _, k := range uniq {
+		s.meta[k] = m
+	}
+}
+
+func (s *Server) getContainerMeta(keys ...string) containerMeta {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	for _, k := range keys {
+		if m := s.meta[k]; m != nil {
+			out := *m
+			out.tmpfs = maps.Clone(m.tmpfs)
+			return out
+		}
+	}
+	return containerMeta{}
+}
+
+func (s *Server) forgetMetaLocked(keys ...string) []string {
+	var removed []string
+	for _, k := range keys {
+		k = strings.TrimPrefix(strings.TrimSpace(k), "/")
+		if k == "" {
+			continue
+		}
+		removed = append(removed, k)
+		if m := s.meta[k]; m != nil {
+			removed = append(removed, m.keys...)
+			for _, alias := range m.keys {
+				delete(s.meta, alias)
+			}
+		}
+	}
+	return removed
+}
+
+func (s *Server) forgetContainer(keys ...string) {
+	s.startMu.Lock()
+	all := s.forgetMetaLocked(keys...)
+	s.startMu.Unlock()
+	for _, k := range all {
+		s.Store.Forget(k)
+		s.Store.Forget(common.Sha256Hex(k))
+	}
 }
 
 func setDefault(m map[string]any, key string, val any) {
@@ -591,7 +642,14 @@ func (s *Server) watchStart(name string) (<-chan bool, func()) {
 
 func (s *Server) notifyStart(name string, ok bool) {
 	s.startMu.Lock()
-	waiters := append([]chan bool(nil), s.startWait[name]...)
+	keys := []string{name}
+	if m := s.meta[name]; m != nil {
+		keys = m.keys
+	}
+	var waiters []chan bool
+	for _, k := range keys {
+		waiters = append(waiters, s.startWait[k]...)
+	}
 	s.startMu.Unlock()
 	for _, ch := range waiters {
 		select {
@@ -601,27 +659,6 @@ func (s *Server) notifyStart(name string, ok bool) {
 	}
 }
 
-func (s *Server) setAutoRemove(name string, on bool) {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	if on {
-		if s.autoRemove == nil {
-			s.autoRemove = map[string]bool{}
-		}
-		s.autoRemove[name] = true
-	} else {
-		delete(s.autoRemove, name)
-	}
-}
-
-func (s *Server) takeAutoRemove(name string) bool {
-	s.startMu.Lock()
-	defer s.startMu.Unlock()
-	ok := s.autoRemove[name]
-	delete(s.autoRemove, name)
-	return ok
-}
-
 func (s *Server) containerStart(c *gin.Context) {
 	if c.Request.Method != "POST" {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
@@ -629,7 +666,7 @@ func (s *Server) containerStart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	_, err := s.WSL.ContainerStart(name)
-	autoRm := s.takeAutoRemove(name)
+	autoRm := s.getContainerMeta(name).autoRemove
 	s.notifyStart(name, err == nil)
 	if err != nil {
 		// Mirror dockerd: an AutoRemove (--rm) container that fails to start
@@ -637,10 +674,9 @@ func (s *Server) containerStart(c *gin.Context) {
 		// unblocks and prints the runtime error instead of hanging in "created".
 		if autoRm {
 			_, _ = s.WSL.ContainerRemove(name, true)
-			s.setTmpfs(name, nil)
-			s.Store.Forget(c.Param("id"))
+			s.forgetContainer(name, c.Param("id"))
 		}
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -657,7 +693,7 @@ func (s *Server) containerStop(c *gin.Context) {
 		opts = append(opts, "--time", t)
 	}
 	if _, err := s.WSL.ContainerStop(name, opts...); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -670,7 +706,7 @@ func (s *Server) containerRestart(c *gin.Context) {
 	}
 	name := s.lookupContainerName(c.Param("id"))
 	if _, err := s.WSL.ContainerRestart(name); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -684,7 +720,7 @@ func (s *Server) containerKill(c *gin.Context) {
 	name := s.lookupContainerName(c.Param("id"))
 	signal := c.Query("signal")
 	if _, err := s.WSL.ContainerKill(name, signal); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
 	c.Status(http.StatusNoContent)
@@ -859,6 +895,7 @@ func (s *Server) containerWait(c *gin.Context) {
 				return
 			}
 		case "destroy":
+			s.forgetContainer(name, containerID, containerName)
 			cancel()
 			done(exitCode)
 			return
@@ -1224,12 +1261,7 @@ func (s *Server) containerAttach(c *gin.Context) {
 			cancelAttach()
 			return
 		}
-		mu.Lock()
-		broken := !connClosed && isPipeBroken(conn)
-		mu.Unlock()
-		if broken {
-			cancelAttach()
-		}
+		watchPipeDisconnect(attachCtx, conn, &mu, &connClosed, cancelAttach)
 	}()
 	if err := cmd.Wait(); err != nil && attachCtx.Err() == nil {
 		slog.Debug("attach ended", "container", name, "err", err)
@@ -1244,9 +1276,19 @@ func (s *Server) containerAttach(c *gin.Context) {
 func (s *Server) awaitStart(ctx context.Context, name string, startCh <-chan bool) (waited, started bool) {
 	deadline := time.Now().Add(time.Minute)
 	for time.Now().Before(deadline) {
+		select {
+		case ok := <-startCh:
+			return true, ok
+		default:
+		}
 		out, err := s.WSL.ContainerInspect(name)
 		if err != nil {
-			return waited, !waited
+			select {
+			case ok := <-startCh:
+				return true, ok
+			default:
+				return waited, !waited
+			}
 		}
 		obj, perr := parseJSON(out)
 		if perr != nil {
@@ -1376,12 +1418,10 @@ func (s *Server) containerDelete(c *gin.Context) {
 		opts = append(opts, "--volumes")
 	}
 	if _, err := s.WSL.ContainerRemove(name, force, opts...); err != nil {
-		c.JSON(wslcErrorStatus(err), gin.H{"message": err.Error()})
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
 	}
-	s.setAutoRemove(name, false)
-	s.setTmpfs(name, nil)
-	s.Store.Forget(id)
+	s.forgetContainer(name, id)
 	c.Status(http.StatusNoContent)
 }
 
@@ -1390,8 +1430,10 @@ func (s *Server) containersPrune(c *gin.Context) {
 	if !ok {
 		return
 	}
+	deleted := parsePrunedItems(out)
+	s.forgetContainer(deleted...)
 	c.JSON(http.StatusOK, gin.H{
-		"ContainersDeleted": parsePrunedItems(out),
+		"ContainersDeleted": deleted,
 		"SpaceReclaimed":    parseReclaimedSpace(out),
 	})
 }

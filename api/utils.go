@@ -61,11 +61,7 @@ func closeWrite(conn net.Conn) {
 
 // wslcErrorStatus maps WSLC's language-independent Win32/WSLC error codes
 // to the corresponding Docker Engine HTTP status code.
-func wslcErrorStatus(err error) int {
-	if err == nil {
-		return http.StatusOK
-	}
-	msg := err.Error()
+func wslcErrorStatus(msg string) int {
 	switch {
 	case strings.Contains(msg, "WSLC_E_IMAGE_NOT_FOUND"),
 		strings.Contains(msg, "WSLC_E_CONTAINER_NOT_FOUND"),
