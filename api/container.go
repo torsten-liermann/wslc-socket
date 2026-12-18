@@ -115,6 +115,7 @@ type hostConfig struct {
 	CapAdd          []string                 `json:"CapAdd,omitempty"`
 	CapDrop         []string                 `json:"CapDrop,omitempty"`
 	Mounts          []mountSpec              `json:"Mounts,omitempty"`
+	Tmpfs           map[string]string        `json:"Tmpfs,omitempty"`
 }
 
 type portBinding struct {
@@ -319,6 +320,27 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 				}
 			}
 			opts = append(opts, "--publish-all")
+		}
+		if hc.Memory > 0 {
+			opts = append(opts, "--memory", strconv.FormatInt(hc.Memory, 10))
+		}
+		if hc.NanoCpus > 0 {
+			opts = append(opts, "--cpus", strconv.FormatFloat(float64(hc.NanoCpus)/1e9, 'f', -1, 64))
+		}
+		if len(hc.Tmpfs) > 0 {
+			paths := make([]string, 0, len(hc.Tmpfs))
+			for p := range hc.Tmpfs {
+				paths = append(paths, p)
+			}
+			sort.Strings(paths)
+			for _, p := range paths {
+				val := strings.TrimSpace(hc.Tmpfs[p])
+				if val != "" {
+					opts = append(opts, "--tmpfs", p+":"+val)
+				} else {
+					opts = append(opts, "--tmpfs", p)
+				}
+			}
 		}
 		if hc.NetworkMode != "" && hc.NetworkMode != "default" && hc.NetworkMode != "host" {
 			opts = append(opts, "--network", hc.NetworkMode)

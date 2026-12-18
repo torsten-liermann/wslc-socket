@@ -601,6 +601,29 @@ func TestBuildCreateArgs(t *testing.T) {
 			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
 		}
 	})
+
+	t.Run("tmpfs, memory and cpus", func(t *testing.T) {
+		opts, _ := buildCreateArgs(&containerCreateRequest{
+			Image: "alpine",
+			HostConfig: &hostConfig{
+				Memory:   512 * 1024 * 1024,
+				NanoCpus: 1_500_000_000,
+				Tmpfs: map[string]string{
+					"/tmp": "rw,mode=1777,size=256m",
+					"/run": "",
+				},
+			},
+		})
+		want := []string{
+			"--memory", "536870912",
+			"--cpus", "1.5",
+			"--tmpfs", "/run",
+			"--tmpfs", "/tmp:rw,mode=1777,size=256m",
+		}
+		if !slices.Equal(opts, want) {
+			t.Errorf("opts\n got: %q\nwant: %q", opts, want)
+		}
+	})
 }
 
 func TestCreatedUnix(t *testing.T) {
