@@ -330,6 +330,28 @@ func TestNormalizeContainerSummary(t *testing.T) {
 			t.Errorf("Ports\n got: %#v\nwant: %#v", ports, want)
 		}
 	})
+	t.Run("fills ImageID from compose label, parses string Networks and JSON metadata label", func(t *testing.T) {
+		got := normalizeContainerSummary(map[string]any{
+			"Names":    "proj-db-1",
+			"Image":    "mcr.microsoft.com/mssql/server:2022-latest",
+			"Networks": "proj_default, proj_extra",
+			"Labels":   `com.docker.compose.image=sha256:99b19660,com.microsoft.wsl.container.metadata={"V1":{"Flags":32,"Ports":[]}},vendor=Microsoft`,
+		})
+		if got["ImageID"] != "sha256:99b19660" {
+			t.Errorf("ImageID = %v, want sha256:99b19660", got["ImageID"])
+		}
+		labels := got["Labels"].(map[string]string)
+		if labels["vendor"] != "Microsoft" || labels["com.microsoft.wsl.container.metadata"] != `{"V1":{"Flags":32,"Ports":[]}}` {
+			t.Errorf("Labels = %#v", labels)
+		}
+		ns := got["NetworkSettings"].(map[string]any)["Networks"].(map[string]any)
+		if _, ok := ns["proj_default"]; !ok {
+			t.Errorf("NetworkSettings.Networks missing proj_default: %#v", ns)
+		}
+		if _, ok := ns["proj_extra"]; !ok {
+			t.Errorf("NetworkSettings.Networks missing proj_extra: %#v", ns)
+		}
+	})
 }
 
 func TestNormalizeVolumeObj(t *testing.T) {

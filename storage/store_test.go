@@ -47,6 +47,26 @@ func TestForget(t *testing.T) {
 	s.Forget("never-registered") // must not panic
 }
 
+func TestAliasAndForgetName(t *testing.T) {
+	s := NewStore()
+	oldID := s.Register("tmp_web")
+	newID := s.Register("web")
+	s.Alias(oldID, "web")
+	if got, ok := s.Name(oldID); !ok || got != "web" {
+		t.Fatalf("Name(oldID) = %q, %v; want web, true", got, ok)
+	}
+	if got, ok := s.Name(newID); !ok || got != "web" {
+		t.Fatalf("Name(newID) = %q, %v; want web, true", got, ok)
+	}
+	s.ForgetName("web")
+	if _, ok := s.Name(oldID); ok {
+		t.Fatal("oldID still resolves after ForgetName")
+	}
+	if _, ok := s.Name(newID); ok {
+		t.Fatal("newID still resolves after ForgetName")
+	}
+}
+
 func TestExecLifecycle(t *testing.T) {
 	s := NewStore()
 	cfg := ExecConfig{Container: "web", Cmd: []string{"id", "-u"}, AttachStdout: true}

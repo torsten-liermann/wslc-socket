@@ -84,6 +84,28 @@ func (s *Store) Forget(id string) {
 	s.mu.Unlock()
 }
 
+// Alias maps an existing container ID (for instance, a pre-rename ID kept by
+// Docker Compose) to a container name.
+func (s *Store) Alias(id, name string) {
+	if id == "" || name == "" {
+		return
+	}
+	s.mu.Lock()
+	s.ids[id] = name
+	s.mu.Unlock()
+}
+
+// ForgetName removes every ID (canonical or aliased) that resolves to name.
+func (s *Store) ForgetName(name string) {
+	s.mu.Lock()
+	for id, n := range s.ids {
+		if n == name {
+			delete(s.ids, id)
+		}
+	}
+	s.mu.Unlock()
+}
+
 // RegisterExec stores a new exec instance and returns its id.
 func (s *Store) RegisterExec(cfg ExecConfig) string {
 	raw := cfg.Container + ":" + time.Now().Format(time.RFC3339Nano) + ":" + strconv.FormatUint(s.seq.Add(1), 10)

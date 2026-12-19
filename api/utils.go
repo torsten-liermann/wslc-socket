@@ -259,9 +259,7 @@ func normalizeLabels(v any) map[string]string {
 			}
 		}
 		// A comma- or newline-separated list, e.g. "a=1,b=2"
-		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-			return r == ',' || r == '\n'
-		}) {
+		for _, part := range splitTopLevelLabels(raw) {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
@@ -272,6 +270,49 @@ func normalizeLabels(v any) map[string]string {
 		}
 	}
 	return out
+}
+
+// splitTopLevelLabels splits a comma- or newline-separated label string while
+// ignoring commas inside JSON objects/arrays or quoted strings (such as
+// com.microsoft.wsl.container.metadata={...}).
+func splitTopLevelLabels(raw string) []string {
+	var parts []string
+	start, depth := 0, 0
+	inQuotes, escaped := false, false
+	for i := 0; i < len(raw); i++ {
+		ch := raw[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		if inQuotes {
+			if ch == '\\' {
+				escaped = true
+			} else if ch == '"' {
+				inQuotes = false
+			}
+			continue
+		}
+		switch ch {
+		case '"':
+			inQuotes = true
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth > 0 {
+				depth--
+			}
+		case ',', '\n':
+			if depth == 0 {
+				parts = append(parts, raw[start:i])
+				start = i + 1
+			}
+		}
+	}
+	if start <= len(raw) {
+		parts = append(parts, raw[start:])
+	}
+	return parts
 }
 
 func normalizeMounts(v any) []map[string]any {
@@ -412,9 +453,7 @@ func normalizeStringMap(v any) map[string]string {
 				return normalizeStringMap(m)
 			}
 		}
-		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
-			return r == ',' || r == '\n'
-		}) {
+		for _, part := range splitTopLevelLabels(raw) {
 			part = strings.TrimSpace(part)
 			if part == "" {
 				continue
@@ -590,26 +629,50 @@ func normalizeContainerSummary(o map[string]any) gin.H {
 			names = append(names, str(n))
 		}
 	}
-	networks := normalizeObjectMap(o["Networks"])
-	for k, v := range networks {
-		if _, ok := v.(map[string]any); !ok {
+	networks := parseContainerNetworks(o["Networks"])
+	labels := normalizeStringMap(o["Labels"])
+	imageID := str(o["ImageID"])
+	if imageID == "" {
+		imageID = labels["com.docker.compose.image"]
+	}
+	return gin.H{
+		"Id":              id,
+		"Names":           names,
+		"Image":           str(o["Image"]),
+		"ImageID":         imageID,
+		"Command":         unquoteCommand(str(o["Command"])),
+		"Created":         createdUnix(o),
+		"Status":          str(o["Status"]),
+		"State":           str(o["State"]),
+		"Ports":           parseContainerPorts(o["Ports"]),
+		"Labels":          labels,
+		"Networks":        networks,
+		"NetworkSettings": map[string]any{"Networks": networks},
+		"Mounts":          normalizeObjectSlice(o["Mounts"]),
+	}
+}
+
+// parseContainerNetworks turns wslc container list Networks (either a map or a
+// comma-separated list of network names like "proj_default,extra") into the
+// Docker API map of network name -> endpoint summary object.
+func parseContainerNetworks(v any) map[string]any {
+	networks := normalizeObjectMap(v)
+	if len(networks) == 0 {
+		if raw, ok := v.(string); ok {
+			for _, part := range strings.Split(raw, ",") {
+				n := strings.TrimSpace(part)
+				if n != "" && n != "null" && n != "{}" && !strings.HasPrefix(n, "{") {
+					networks[n] = map[string]any{}
+				}
+			}
+		}
+	}
+	for k, val := range networks {
+		if _, ok := val.(map[string]any); !ok {
 			networks[k] = map[string]any{}
 		}
 	}
-	return gin.H{
-		"Id":       id,
-		"Names":    names,
-		"Image":    str(o["Image"]),
-		"ImageID":  str(o["ImageID"]),
-		"Command":  unquoteCommand(str(o["Command"])),
-		"Created":  createdUnix(o),
-		"Status":   str(o["Status"]),
-		"State":    str(o["State"]),
-		"Ports":    parseContainerPorts(o["Ports"]),
-		"Labels":   normalizeStringMap(o["Labels"]),
-		"Networks": networks,
-		"Mounts":   normalizeObjectSlice(o["Mounts"]),
-	}
+	return networks
 }
 
 // networkSummaryKeys maps the fields of `wslc network ls --format json`, the

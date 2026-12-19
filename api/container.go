@@ -402,6 +402,7 @@ func (s *Server) containersCreate(c *gin.Context) {
 	}
 	id := s.Store.Register(name)
 	s.setContainerMeta(name, req.HostConfig)
+	s.setCreateSpec(name, req.Image, opts, cmdArgs)
 	c.JSON(http.StatusCreated, gin.H{
 		"Id":       id,
 		"Warnings": []string{},
@@ -521,10 +522,19 @@ func normalizeContainerInspect(obj map[string]any, meta containerMeta) {
 	}
 }
 
+type extraNetworkConnect struct {
+	network string
+	opts    []string
+}
+
 type containerMeta struct {
 	autoRemove      bool
 	publishAllPorts bool
 	tmpfs           map[string]string
+	createImage     string
+	createOpts      []string
+	createCmd       []string
+	extraNetworks   []extraNetworkConnect
 	attaching       int
 	attachDone      chan struct{}
 }
@@ -542,6 +552,27 @@ func (s *Server) setContainerMeta(name string, hc *hostConfig) {
 		s.meta = map[string]*containerMeta{}
 	}
 	s.meta[name] = m
+}
+
+func (s *Server) setCreateSpec(name, image string, opts, cmdArgs []string) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if m := s.meta[name]; m != nil {
+		m.createImage = image
+		m.createOpts = slices.Clone(opts)
+		m.createCmd = slices.Clone(cmdArgs)
+	}
+}
+
+func (s *Server) recordExtraNetwork(name, network string, opts []string) {
+	s.startMu.Lock()
+	defer s.startMu.Unlock()
+	if m := s.meta[name]; m != nil && m.createImage != "" {
+		m.extraNetworks = append(m.extraNetworks, extraNetworkConnect{
+			network: network,
+			opts:    slices.Clone(opts),
+		})
+	}
 }
 
 func (s *Server) getContainerMeta(name string) containerMeta {
@@ -566,7 +597,7 @@ func (s *Server) forgetContainer(name string) {
 	s.startMu.Lock()
 	delete(s.meta, name)
 	s.startMu.Unlock()
-	s.Store.Forget(common.Sha256Hex(name))
+	s.Store.ForgetName(name)
 }
 
 func (s *Server) beginAttach(name string) func() {
@@ -662,6 +693,12 @@ func (s *Server) containerStart(c *gin.Context) {
 	_, err := s.WSL.ContainerStart(name)
 	s.startMu.Lock()
 	m := s.meta[name]
+	if err == nil && m != nil {
+		m.createImage = ""
+		m.createOpts = nil
+		m.createCmd = nil
+		m.extraNetworks = nil
+	}
 	s.startMu.Unlock()
 	autoRm := m != nil && m.autoRemove
 	s.notifyStart(name, err == nil)
@@ -987,8 +1024,87 @@ func (s *Server) containerRename(c *gin.Context) {
 		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
 		return
 	}
-	// wslc (3.0.5) has no `container rename`.
-	c.JSON(http.StatusNotImplemented, gin.H{"message": ERROR_RENAME_UNSUPPORTED})
+	newName := strings.TrimPrefix(strings.TrimSpace(c.Query("name")), "/")
+	if newName == "" {
+		c.JSON(http.StatusBadRequest, gin.H{"message": "name must not be empty"})
+		return
+	}
+	reqID := c.Param("id")
+	oldName := s.lookupContainerName(reqID)
+
+	// wslc (3.0.5) has no `container rename`. For an unstarted container created
+	// through this shim (the exact pattern Docker Compose uses when recreating a
+	// service: create <id>_<name>, remove old <name>, rename <id>_<name> -> <name>,
+	// start <id>), recreate the unstarted container under the new name and alias
+	// the original ID to it.
+	s.startMu.Lock()
+	orig := s.meta[oldName]
+	var spec containerMeta
+	canRecreate := orig != nil && orig.createImage != ""
+	if canRecreate {
+		spec = containerMeta{
+			autoRemove:      orig.autoRemove,
+			publishAllPorts: orig.publishAllPorts,
+			tmpfs:           maps.Clone(orig.tmpfs),
+			createImage:     orig.createImage,
+			createOpts:      slices.Clone(orig.createOpts),
+			createCmd:       slices.Clone(orig.createCmd),
+			extraNetworks:   slices.Clone(orig.extraNetworks),
+		}
+	}
+	s.startMu.Unlock()
+	if !canRecreate {
+		c.JSON(http.StatusNotImplemented, gin.H{"message": ERROR_RENAME_UNSUPPORTED})
+		return
+	}
+	if newName == oldName {
+		c.Status(http.StatusNoContent)
+		return
+	}
+	out, err := s.WSL.ContainerInspect(oldName)
+	if err != nil {
+		c.JSON(http.StatusNotFound, gin.H{"message": ERROR_404})
+		return
+	}
+	obj, err := parseJSON(out)
+	if err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	state, _ := obj["State"].(map[string]any)
+	if !strings.EqualFold(str(state["Status"]), "created") {
+		c.JSON(http.StatusNotImplemented, gin.H{"message": ERROR_RENAME_UNSUPPORTED})
+		return
+	}
+	if _, err := s.WSL.ContainerCreate(newName, spec.createImage, spec.createCmd, spec.createOpts...); err != nil {
+		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
+		return
+	}
+	for _, en := range spec.extraNetworks {
+		if _, err := s.WSL.NetworkConnect(en.network, newName, en.opts...); err != nil {
+			_, _ = s.WSL.ContainerRemove(newName, true)
+			c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+			return
+		}
+	}
+	if _, err := s.WSL.ContainerRemove(oldName, true); err != nil {
+		_, _ = s.WSL.ContainerRemove(newName, true)
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
+	}
+	s.startMu.Lock()
+	delete(s.meta, oldName)
+	if s.meta == nil {
+		s.meta = map[string]*containerMeta{}
+	}
+	s.meta[newName] = &spec
+	s.startMu.Unlock()
+	s.Store.Register(newName)
+	s.Store.Alias(common.Sha256Hex(oldName), newName)
+	if len(reqID) == 64 {
+		s.Store.Alias(reqID, newName)
+	}
+	c.Status(http.StatusNoContent)
 }
 
 func isTruthy(v string) bool {

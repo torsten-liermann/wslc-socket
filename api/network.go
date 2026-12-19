@@ -184,6 +184,7 @@ func (s *Server) networkConnect(c *gin.Context) {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
+	s.recordExtraNetwork(containerName, network, opts)
 	c.Status(http.StatusOK)
 }
 
