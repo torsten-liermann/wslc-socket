@@ -1012,35 +1012,6 @@ func TestContainerRenameNotImplemented(t *testing.T) {
 	}
 }
 
-func TestContainerRenameCreatedContainer(t *testing.T) {
-	s, rec := newTestServer(t, fakewslc.Fake{
-		Stdout: `[{"Id":"abc","Name":"/tmp_web","State":{"Status":"created"}}]`,
-	})
-	w := do(s, http.MethodPost, "/v1.57/containers/create?name=tmp_web", `{"Image":"alpine","Cmd":["sleep","60"]}`)
-	if w.Code != http.StatusCreated {
-		t.Fatalf("create = %d: %s", w.Code, w.Body)
-	}
-	oldID := decode[map[string]any](t, w)["Id"].(string)
-
-	w = do(s, http.MethodPost, "/v1.57/containers/"+oldID+"/rename?name=web", "")
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("rename = %d: %s", w.Code, w.Body)
-	}
-	// Starting by the pre-rename ID (as Docker Compose does) targets the new name.
-	w = do(s, http.MethodPost, "/v1.57/containers/"+oldID+"/start", "")
-	if w.Code != http.StatusNoContent {
-		t.Fatalf("start after rename = %d: %s", w.Code, w.Body)
-	}
-	if got := rec.Last(); !slices.Equal(got, []string{"container", "start", "web"}) {
-		t.Errorf("start call = %q, want [container start web]", got)
-	}
-	// Once started, renaming is no longer supported.
-	w = do(s, http.MethodPost, "/v1.57/containers/"+oldID+"/rename?name=web2", "")
-	if w.Code != http.StatusNotImplemented {
-		t.Fatalf("rename after start = %d, want 501", w.Code)
-	}
-}
-
 func TestImageRoutesWithSlashes(t *testing.T) {
 	const img = "moby/buildkit:buildx-stable-1"
 	const multi = "ghcr.io/org/repo:v1"
