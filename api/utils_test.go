@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gin-gonic/gin"
 	"github.com/jraylan/wslc-socket/common"
 	"github.com/jraylan/wslc-socket/storage"
 )
@@ -272,8 +273,9 @@ func TestNormalizeContainerSummary(t *testing.T) {
 		if len(got["Ports"].([]map[string]any)) != 1 {
 			t.Errorf("Ports = %v", got["Ports"])
 		}
-		if _, ok := got["Networks"].(map[string]any)["bridge"].(map[string]any); !ok {
-			t.Errorf("Networks = %v", got["Networks"])
+		networks := got["NetworkSettings"].(gin.H)["Networks"].(map[string]any)
+		if _, ok := networks["bridge"].(map[string]any); !ok {
+			t.Errorf("Networks = %v", networks)
 		}
 		if mounts := got["Mounts"].([]map[string]any); mounts == nil || len(mounts) != 0 {
 			t.Errorf("Mounts = %#v, want empty non-nil slice", mounts)

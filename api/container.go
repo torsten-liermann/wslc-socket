@@ -48,6 +48,7 @@ func (s *Server) containersList(c *gin.Context) {
 		return
 	}
 	result := make([]gin.H, 0, len(objs))
+	networks := make([]map[string]any, 0, len(objs))
 	for _, o := range objs {
 		name := str(o["Name"])
 		if name == "" {
@@ -59,7 +60,13 @@ func (s *Server) containersList(c *gin.Context) {
 		if name != "" {
 			s.Store.Register(name)
 		}
-		result = append(result, normalizeContainerSummary(o))
+		summary := normalizeContainerSummary(o)
+		networks = append(networks, summary["NetworkSettings"].(gin.H)["Networks"].(map[string]any))
+		result = append(result, summary)
+	}
+	if err := s.addNetworkIDs(networks...); err != nil {
+		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+		return
 	}
 	c.JSON(http.StatusOK, result)
 }
@@ -491,6 +498,14 @@ func (s *Server) containerInspect(c *gin.Context) {
 		}
 		if ns["Ports"] == nil {
 			ns["Ports"] = ports
+		}
+	}
+	if ns, ok := obj["NetworkSettings"].(map[string]any); ok {
+		if networks, ok := ns["Networks"].(map[string]any); ok {
+			if err := s.addNetworkIDs(networks); err != nil {
+				c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
+				return
+			}
 		}
 	}
 	normalizeContainerInspect(obj, meta)

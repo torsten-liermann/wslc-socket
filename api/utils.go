@@ -581,6 +581,28 @@ func parsePortRange(s string) (start, end int, ok bool) {
 	return p1, p2, true
 }
 
+// summaryNetworks turns the comma-separated names of `wslc container ls` into
+// the map of endpoints that Docker reports.
+func summaryNetworks(v any) map[string]any {
+	names, ok := v.(string)
+	if !ok || strings.HasPrefix(strings.TrimSpace(names), "{") {
+		networks := normalizeObjectMap(v)
+		for k, ep := range networks {
+			if _, ok := ep.(map[string]any); !ok {
+				networks[k] = map[string]any{}
+			}
+		}
+		return networks
+	}
+	networks := map[string]any{}
+	for name := range strings.SplitSeq(names, ",") {
+		if name = strings.TrimSpace(name); name != "" {
+			networks[name] = map[string]any{}
+		}
+	}
+	return networks
+}
+
 func normalizeContainerSummary(o map[string]any) gin.H {
 	name := str(o["Name"])
 	if name == "" {
@@ -597,25 +619,21 @@ func normalizeContainerSummary(o map[string]any) gin.H {
 			names = append(names, str(n))
 		}
 	}
-	networks := normalizeObjectMap(o["Networks"])
-	for k, v := range networks {
-		if _, ok := v.(map[string]any); !ok {
-			networks[k] = map[string]any{}
-		}
-	}
 	return gin.H{
-		"Id":       id,
-		"Names":    names,
-		"Image":    str(o["Image"]),
-		"ImageID":  str(o["ImageID"]),
-		"Command":  unquoteCommand(str(o["Command"])),
-		"Created":  createdUnix(o),
-		"Status":   str(o["Status"]),
-		"State":    str(o["State"]),
-		"Ports":    parseContainerPorts(o["Ports"]),
-		"Labels":   normalizeStringMap(o["Labels"]),
-		"Networks": networks,
-		"Mounts":   normalizeObjectSlice(o["Mounts"]),
+		"Id":      id,
+		"Names":   names,
+		"Image":   str(o["Image"]),
+		"ImageID": str(o["ImageID"]),
+		"Command": unquoteCommand(str(o["Command"])),
+		"Created": createdUnix(o),
+		"Status":  str(o["Status"]),
+		"State":   str(o["State"]),
+		"Ports":   parseContainerPorts(o["Ports"]),
+		"Labels":  normalizeStringMap(o["Labels"]),
+		"Mounts":  normalizeObjectSlice(o["Mounts"]),
+		"NetworkSettings": gin.H{
+			"Networks": summaryNetworks(o["Networks"]),
+		},
 	}
 }
 
