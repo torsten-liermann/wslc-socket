@@ -218,7 +218,7 @@ func TestContainersList(t *testing.T) {
 	if len(list) != 2 || list[0]["Id"] != common.Sha256Hex("web") || list[1]["Image"] != "postgres" {
 		t.Fatalf("list = %v", list)
 	}
-	if got := rec.Last(); !slices.Equal(got, []string{"container", "ls", "--format", "json", "--all"}) {
+	if got := rec.Calls()[0]; !slices.Equal(got, []string{"container", "ls", "--format", "json", "--all"}) {
 		t.Errorf("wslc args = %q", got)
 	}
 	// Listing registers the names, so the IDs resolve afterwards.

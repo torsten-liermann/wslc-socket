@@ -37,18 +37,29 @@ func (s *Server) containersList(c *gin.Context) {
 	if c.Query("all") == "1" || c.Query("all") == "true" {
 		opts = append(opts, "--all")
 	}
-	out, err := s.WSL.ContainerList(opts...)
+	result, err := s.listContainers(opts)
+	if err != nil {
+		// Inspecting fails as a whole if a container is removed at that moment.
+		result, err = s.listContainers(opts)
+	}
 	if err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}
-	objs, _ := parseJSONLines(out)
-	if objs == nil {
-		c.JSON(http.StatusOK, []any{})
-		return
+	c.JSON(http.StatusOK, result)
+}
+
+func (s *Server) listContainers(opts []string) ([]gin.H, error) {
+	out, err := s.WSL.ContainerList(opts...)
+	if err != nil {
+		return nil, err
 	}
-	result := make([]gin.H, 0, len(objs))
-	networks := make([]map[string]any, 0, len(objs))
+	objs, _ := parseJSONLines(out)
+	if len(objs) == 0 {
+		return []gin.H{}, nil
+	}
+	names := make([]string, 0, len(objs))
+	rows := make(map[string]gin.H, len(objs))
 	for _, o := range objs {
 		name := str(o["Name"])
 		if name == "" {
@@ -60,15 +71,58 @@ func (s *Server) containersList(c *gin.Context) {
 		if name != "" {
 			s.Store.Register(name)
 		}
-		summary := normalizeContainerSummary(o)
-		networks = append(networks, summary["NetworkSettings"].(gin.H)["Networks"].(map[string]any))
-		result = append(result, summary)
+		names = append(names, name)
+		rows[name] = normalizeContainerSummary(o)
 	}
-	if err := s.addNetworkIDs(networks...); err != nil {
-		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
-		return
+	if err := s.completeSummaries(names, rows); err != nil {
+		return nil, err
 	}
-	c.JSON(http.StatusOK, result)
+	result := make([]gin.H, 0, len(rows))
+	for _, name := range names {
+		if row, ok := rows[name]; ok {
+			result = append(result, row)
+		}
+	}
+	return result, nil
+}
+
+// completeSummaries adds what `wslc container ls` leaves out or cuts short: the
+// mounts, the image ID, labels with a comma in the value and network IDs.
+//
+// Compose reads them to decide whether a running container still matches its
+// service. If something is missing, it recreates the container on each `up`,
+// which fails because wslc cannot rename containers. By then the original is
+// gone, so an incomplete answer is worse than an error.
+func (s *Server) completeSummaries(names []string, rows map[string]gin.H) error {
+	out, err := s.WSL.ContainerInspectAll(names...)
+	vanished := err != nil && wslcErrorStatus(err.Error()) == http.StatusNotFound
+	if err != nil && !vanished {
+		return err
+	}
+	inspected := map[string]map[string]any{}
+	objs, _ := parseJSONLines(out)
+	for _, o := range objs {
+		inspected[strings.TrimPrefix(str(o["Name"]), "/")] = o
+	}
+	networks := make([]map[string]any, 0, len(rows))
+	for name, row := range rows {
+		obj, ok := inspected[name]
+		if !ok && vanished {
+			delete(rows, name) // removed since wslc listed it
+			continue
+		}
+		networks = append(networks, row["NetworkSettings"].(gin.H)["Networks"].(map[string]any))
+		if mounts, ok := obj["Mounts"].([]any); ok {
+			row["Mounts"] = dockerMounts(mounts, s.getContainerMeta(name))
+		}
+		if id := str(obj["Image"]); id != "" {
+			row["ImageID"] = id
+		}
+		if config, ok := obj["Config"].(map[string]any); ok && config["Labels"] != nil {
+			row["Labels"] = config["Labels"]
+		}
+	}
+	return s.addNetworkIDs(networks...)
 }
 
 // containerCreateRequest is the Docker Engine POST /containers/create body.
@@ -588,26 +642,32 @@ func normalizeContainerInspect(obj map[string]any, meta containerMeta) {
 	}
 
 	if mounts, ok := obj["Mounts"].([]any); ok {
-		filtered := make([]any, 0, len(mounts))
-		for _, item := range mounts {
-			m, ok := item.(map[string]any)
-			if !ok {
-				filtered = append(filtered, item)
+		obj["Mounts"] = dockerMounts(mounts, meta)
+	}
+}
+
+// dockerMounts turns the mounts of `wslc container inspect` into those of the
+// Docker API.
+func dockerMounts(mounts []any, meta containerMeta) []any {
+	filtered := make([]any, 0, len(mounts))
+	for _, item := range mounts {
+		m, ok := item.(map[string]any)
+		if !ok {
+			filtered = append(filtered, item)
+			continue
+		}
+		// dockerd exposes --tmpfs entries under HostConfig.Tmpfs rather than Mounts.
+		if str(m["Type"]) == "tmpfs" && len(meta.tmpfs) > 0 {
+			if _, fromTmpfs := meta.tmpfs[str(m["Destination"])]; fromTmpfs {
 				continue
 			}
-			// dockerd exposes --tmpfs entries under HostConfig.Tmpfs rather than Mounts.
-			if str(m["Type"]) == "tmpfs" && len(meta.tmpfs) > 0 {
-				if _, fromTmpfs := meta.tmpfs[str(m["Destination"])]; fromTmpfs {
-					continue
-				}
-			}
-			if m["RW"] == nil && m["ReadWrite"] != nil {
-				m["RW"] = m["ReadWrite"]
-			}
-			filtered = append(filtered, m)
 		}
-		obj["Mounts"] = filtered
+		if m["RW"] == nil && m["ReadWrite"] != nil {
+			m["RW"] = m["ReadWrite"]
+		}
+		filtered = append(filtered, m)
 	}
+	return filtered
 }
 
 func setDefault(m map[string]any, key string, val any) {

@@ -11,11 +11,6 @@ import (
 
 // addNetworkIDs sets the NetworkID of every endpoint in the given maps, which
 // are keyed by network name. wslc reports only the name.
-//
-// Compose compares the IDs of a running container with those of its networks.
-// Without them it takes every container for a changed one and recreates it on
-// each `up`, which fails because wslc cannot rename containers. By then the
-// original is gone, so an answer without IDs is worse than an error.
 func (s *Server) addNetworkIDs(containers ...map[string]any) error {
 	if !slices.ContainsFunc(containers, func(networks map[string]any) bool { return len(networks) > 0 }) {
 		return nil
