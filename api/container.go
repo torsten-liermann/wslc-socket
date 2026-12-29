@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
-	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -1193,65 +1192,6 @@ func (s *Server) containerLogs(c *gin.Context) {
 			msg := fmt.Sprintf("Error grabbing logs: %v: %s\n", err, errTail.String())
 			_, _ = stdFrameWriter{mu: &mu, w: c.Writer, stream: 2, flusher: flusher}.Write([]byte(msg))
 		}
-	}
-}
-
-func (s *Server) containerStats(c *gin.Context) {
-	if c.Request.Method != "GET" {
-		c.JSON(http.StatusMethodNotAllowed, gin.H{"message": ERROR_405})
-		return
-	}
-	name := s.lookupContainerName(c.Param("id"))
-	stream := c.Query("stream") != "0" && c.Query("stream") != "false"
-	if !stream {
-		c.JSON(http.StatusOK, s.synthesizeStats(name))
-		return
-	}
-	c.Header("Content-Type", "application/json")
-	c.Status(http.StatusOK)
-	flusher, _ := c.Writer.(http.Flusher)
-	// Loop until client disconnects, emitting a stats frame per second.
-	ctx := c.Request.Context()
-	ticker := time.NewTicker(time.Second)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-ticker.C:
-			b, _ := json.Marshal(s.synthesizeStats(name))
-			b = append(b, '\n')
-			c.Writer.Write(b)
-			if flusher != nil {
-				flusher.Flush()
-			}
-		}
-	}
-}
-
-func (s *Server) synthesizeStats(name string) gin.H {
-	now := time.Now().UTC().Format(time.RFC3339Nano)
-	return gin.H{
-		"read":          now,
-		"preread":       now,
-		"pids_stats":    gin.H{"current": 0},
-		"blkio_stats":   gin.H{},
-		"num_procs":     0,
-		"storage_stats": gin.H{},
-		"cpu_stats": gin.H{
-			"cpu_usage":        gin.H{"total_usage": 0, "percpu_usage": []int64{}},
-			"system_cpu_usage": 0,
-			"online_cpus":      runtime.NumCPU(),
-			"throttling_data":  gin.H{},
-		},
-		"precpu_stats": gin.H{
-			"cpu_usage":       gin.H{"total_usage": 0},
-			"throttling_data": gin.H{},
-		},
-		"memory_stats": gin.H{"usage": 0, "max_usage": 0, "limit": 0, "stats": gin.H{}},
-		"name":         "/" + name,
-		"id":           common.Sha256Hex(name),
-		"networks":     gin.H{},
 	}
 }
 

@@ -291,11 +291,11 @@ func (w *WSLContainer) ContainerLogs(name string, opts ...string) (string, error
 	return w.buildCmd(Container, args...)
 }
 
-// ContainerStats returns resource usage; opts may carry --stream, --no-stream.
-func (w *WSLContainer) ContainerStats(name string, opts ...string) (string, error) {
-	args := append([]string{"stats"}, opts...)
-	args = append(args, name)
-	return w.buildCmd(Container, args...)
+// ContainerStats returns the resource usage of all running containers. Measuring
+// the CPU usage takes a second or two, and wslc measures ten containers at a
+// time.
+func (w *WSLContainer) ContainerStats(opts ...string) (string, error) {
+	return w.buildCmd(Container, append([]string{"stats"}, opts...)...)
 }
 
 // ContainerTop runs ps in the container; psArgs override default ps flags.

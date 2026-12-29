@@ -160,6 +160,7 @@ func sizeValue(v any) int64 {
 
 func parseHumanSize(s string) int64 {
 	s = strings.TrimSpace(s)
+	s = strings.Replace(s, "e+03", "000", 1) // wslc rounds 999.9kB to "1e+03kB"
 	i := strings.IndexFunc(s, func(r rune) bool { return (r < '0' || r > '9') && r != '.' })
 	num, unit := s, ""
 	if i >= 0 {

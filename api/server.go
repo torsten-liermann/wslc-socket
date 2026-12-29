@@ -34,6 +34,7 @@ type Server struct {
 	Store  *storage.Store
 	WSL    *wslc.WSLContainer
 	reaper *sessionReaper
+	stats  statsSampler
 
 	versionOnce sync.Once
 	engineVer   string
