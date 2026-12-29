@@ -39,7 +39,7 @@ const spaced = `web --canary" --canary \`
 // wslc 3.0.5 was checked to consume the next argument as the value even if it
 // starts with a dash. Check that again before adding an option here.
 var wslcFlags = map[string]bool{
-	"--alias": true, "--build-arg": true, "--cap-add": true, "--cap-drop": true, "--cpus": true,
+	"--build-arg": true, "--cap-add": true, "--cap-drop": true, "--cpus": true,
 	"--driver": true, "--entrypoint": true, "--env": true, "--file": true, "--filter": true,
 	"--format": true, "--gateway": true, "--health-cmd": true, "--health-interval": true,
 	"--health-retries": true, "--health-start-period": true, "--health-timeout": true,
@@ -102,18 +102,18 @@ func scanArgs(args []string) (injected string, end int) {
 
 func TestInjectedOptionDetector(t *testing.T) {
 	for line, want := range map[string]string{
-		"image save --output f alpine":                    "",
-		"image save --output f --canary":                  canary,
-		"image save --output --canary alpine":             "",
-		"container create --name --canary alpine":         "",
-		"container create --name web --canary alpine":     canary,
-		"container create --name web alpine sh --canary":  "",
-		"container exec --user --canary web ls --canary":  "",
-		"container exec --canary ls":                      canary,
-		"container cp - web:/x":                           "",
-		"container rm --force --canary":                   canary,
-		"container logs --tail 5 web --canary":            canary,
-		"network connect --alias --canary net --canary=x": "--canary=x",
+		"image save --output f alpine":                            "",
+		"image save --output f --canary":                          canary,
+		"image save --output --canary alpine":                     "",
+		"container create --name --canary alpine":                 "",
+		"container create --name web --canary alpine":             canary,
+		"container create --name web alpine sh --canary":          "",
+		"container exec --user --canary web ls --canary":          "",
+		"container exec --canary ls":                              canary,
+		"container cp - web:/x":                                   "",
+		"container rm --force --canary":                           canary,
+		"container logs --tail 5 web --canary":                    canary,
+		"network connect --network-alias --canary net --canary=x": "--canary=x",
 	} {
 		if got := injectedOption(strings.Fields(line)); got != want {
 			t.Errorf("%s: got %q, want %q", line, got, want)
@@ -259,7 +259,7 @@ func testNoInputBecomesAWslcOption(t *testing.T, payload string) {
 		"/exec/:id/start":      {`{}`, `{"Detach":true}`},
 		"/networks/create": {
 			`{"Name":"net",` + all + `,"IPAM":{"Config":[{"Subnet":"--canary","Gateway":"--canary"}]}}`, `{"Name":"--canary"}`},
-		"/networks/:id/connect":    {`{"Container":"web","EndpointConfig":{"Aliases":["--canary"]}}`, `{"Container":"--canary"}`},
+		"/networks/:id/connect":    {`{"Container":"web","EndpointConfig":{"Aliases":["--canary"],"IPAMConfig":{"IPv4Address":"--canary"}}}`, `{"Container":"--canary"}`},
 		"/networks/:id/disconnect": {`{"Container":"web","Force":true}`, `{"Container":"--canary"}`},
 		"/volumes/create":          {`{"Name":"vol",` + all + `}`, `{"Name":"--canary"}`},
 	}

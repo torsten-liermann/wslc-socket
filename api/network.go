@@ -200,8 +200,8 @@ func (s *Server) networkConnect(c *gin.Context) {
 	}
 	network := c.Param("id")
 	var req struct {
-		Container      string         `json:"Container"`
-		EndpointConfig map[string]any `json:"EndpointConfig,omitempty"`
+		Container      string          `json:"Container"`
+		EndpointConfig *endpointConfig `json:"EndpointConfig,omitempty"`
 	}
 	if err := json.NewDecoder(c.Request.Body).Decode(&req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"message": err.Error()})
@@ -211,13 +211,7 @@ func (s *Server) networkConnect(c *gin.Context) {
 		return
 	}
 	containerName := s.lookupContainerName(req.Container)
-	opts := []string{}
-	if aliases, ok := req.EndpointConfig["Aliases"].([]any); ok {
-		for _, a := range aliases {
-			opts = append(opts, "--alias", str(a))
-		}
-	}
-	if _, err := s.WSL.NetworkConnect(network, containerName, opts...); err != nil {
+	if _, err := s.WSL.NetworkConnect(network, containerName, endpointOpts(req.EndpointConfig)...); err != nil {
 		c.JSON(http.StatusInternalServerError, gin.H{"message": err.Error()})
 		return
 	}

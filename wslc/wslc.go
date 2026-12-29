@@ -533,7 +533,7 @@ func (w *WSLContainer) NetworkInspectAll(names ...string) (string, error) {
 }
 
 // NetworkConnect attaches a container to a network.
-// opts may carry --alias, --ip, --ip6, --link, --link-local-ip.
+// opts may carry --network-alias, --ip, --link, --link-local-ip, --driver-opt.
 func (w *WSLContainer) NetworkConnect(network, container string, opts ...string) (string, error) {
 	args := append([]string{"connect"}, opts...)
 	args = append(args, network, container)

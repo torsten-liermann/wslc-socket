@@ -386,34 +386,59 @@ func buildCreateArgs(req *containerCreateRequest) (opts []string, cmdArgs []stri
 			opts = append(opts, "--cap-drop", c)
 		}
 	}
-	if req.NetworkingConfig != nil && len(req.NetworkingConfig.EndpointsConfig) > 0 {
-		netNames := make([]string, 0, len(req.NetworkingConfig.EndpointsConfig))
-		for k := range req.NetworkingConfig.EndpointsConfig {
-			netNames = append(netNames, k)
+	primary, _ := requestedNetworks(req)
+	if primary != "" && !slices.Contains(opts, "--network") {
+		opts = append(opts, "--network", primary)
+	}
+	if req.NetworkingConfig != nil {
+		if primary == "" {
+			primary = "default"
 		}
-		sort.Strings(netNames)
-		hasNetworkFlag := slices.Contains(opts, "--network")
-		for _, netName := range netNames {
-			ep := req.NetworkingConfig.EndpointsConfig[netName]
-			if ep == nil {
-				continue
-			}
-			if !hasNetworkFlag && netName != "" && netName != "default" && netName != "host" {
-				opts = append(opts, "--network", netName)
-				hasNetworkFlag = true
-			}
-			for _, alias := range ep.Aliases {
-				if alias != "" {
-					opts = append(opts, "--network-alias", alias)
-				}
-			}
-			if ep.IPAMConfig != nil && ep.IPAMConfig.IPv4Address != "" {
-				opts = append(opts, "--ip", ep.IPAMConfig.IPv4Address)
-			}
-		}
+		opts = append(opts, endpointOpts(req.NetworkingConfig.EndpointsConfig[primary])...)
 	}
 	cmdArgs = append(cmdArgs, req.Cmd...)
 	return opts, cmdArgs
+}
+
+// requestedNetworks returns the network to create the container with and those
+// to connect it to before it starts. `wslc container create` takes several
+// networks, but then refuses aliases, which Compose sets on each of them.
+func requestedNetworks(req *containerCreateRequest) (primary string, others []string) {
+	builtin := func(name string) bool { return name == "" || name == "default" || name == "host" }
+	if req.HostConfig != nil && !builtin(req.HostConfig.NetworkMode) {
+		primary = req.HostConfig.NetworkMode
+	}
+	if req.NetworkingConfig == nil {
+		return primary, nil
+	}
+	for _, name := range slices.Sorted(maps.Keys(req.NetworkingConfig.EndpointsConfig)) {
+		switch {
+		case builtin(name) || name == primary:
+		case primary == "":
+			primary = name
+		default:
+			others = append(others, name)
+		}
+	}
+	return primary, others
+}
+
+// endpointOpts are the flags that `container create` and `network connect`
+// share.
+func endpointOpts(ep *endpointConfig) []string {
+	if ep == nil {
+		return nil
+	}
+	var opts []string
+	for _, alias := range ep.Aliases {
+		if alias != "" {
+			opts = append(opts, "--network-alias", alias)
+		}
+	}
+	if ep.IPAMConfig != nil && ep.IPAMConfig.IPv4Address != "" {
+		opts = append(opts, "--ip", ep.IPAMConfig.IPv4Address)
+	}
+	return opts
 }
 
 func (s *Server) containersCreate(c *gin.Context) {
@@ -437,10 +462,24 @@ func (s *Server) containersCreate(c *gin.Context) {
 	if name == "" {
 		name = randomContainerName()
 	}
+	_, others := requestedNetworks(&req)
+	if len(others) > 0 && rejectOptionNames(c, append(others, name)...) {
+		return
+	}
 	opts, cmdArgs := buildCreateArgs(&req)
 	if _, err := s.WSL.ContainerCreate(name, req.Image, cmdArgs, opts...); err != nil {
 		c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
 		return
+	}
+	for _, network := range others {
+		if _, err := s.WSL.NetworkConnect(network, name, endpointOpts(req.NetworkingConfig.EndpointsConfig[network])...); err != nil {
+			// Docker creates the container with all its networks or not at all.
+			if _, rmErr := s.WSL.ContainerRemove(name, true, "--volumes"); rmErr != nil {
+				slog.Warn("container left behind after a failed create", "name", name, "err", rmErr)
+			}
+			c.JSON(wslcErrorStatus(err.Error()), gin.H{"message": err.Error()})
+			return
+		}
 	}
 	id := s.Store.Register(name)
 	s.setContainerMeta(name, req.HostConfig)
